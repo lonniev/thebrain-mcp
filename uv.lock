@@ -1942,7 +1942,7 @@ requires-dist = [
     { name = "python-dateutil", specifier = ">=2.8.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.16.0" },
-    { name = "tollbooth-dpyc", extras = ["nostr"], specifier = "==0.133.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr"], specifier = "==0.133.1" },
 ]
 provides-extras = ["dev"]
 
@@ -1954,7 +1954,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.133.0"
+version = "0.133.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -1962,9 +1962,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f7/7d/1fff600ed9cc067f51f19da5ac1d7c56c590711acf14fd6aa897cbf64744/tollbooth_dpyc-0.133.0.tar.gz", hash = "sha256:dd98ff456c83106d087b99e82ec18b4a7052808f7c178e727010169e26fc8bbe", size = 3067037, upload-time = "2026-11-29T14:27:53.825Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/16/98816e8b5f413908a15657fdc4308911da79dec606f2605f1cdf4fdc68c8/tollbooth_dpyc-0.133.1.tar.gz", hash = "sha256:ab4265fa9bd3bff88d4cdf27b13d2fb2b9e74e5aa586e7fa3bba4d8fbf5d4c88", size = 3072350, upload-time = "2026-11-29T18:10:14.119Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/e6/ee577f538f64f5af95f6d8a6f90e08ae40628cf7aae8bf04d0210a16644b/tollbooth_dpyc-0.133.0-py3-none-any.whl", hash = "sha256:9dc3bd821e486f446de025f0e68bb84763ee19ab3958808f398e7cf9679925a2", size = 554479, upload-time = "2026-11-29T14:27:51.738Z" },
+    { url = "https://files.pythonhosted.org/packages/94/8c/5adacefabb8ce408b5542294901abdd1a938aa4cffdc25878d11a3e410f3/tollbooth_dpyc-0.133.1-py3-none-any.whl", hash = "sha256:7d366c19fda3fc2da28867ae4a86e84ca3c84ca881d02912656bc9f9eb0c8164", size = 555998, upload-time = "2026-11-29T18:10:12.398Z" },
 ]
 
 [package.optional-dependencies]
