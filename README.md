@@ -210,6 +210,8 @@ The [DPYC Oracle](https://dpyc-oracle.fastmcp.app/mcp) lists the live network wi
 
 DPYC™, Tollbooth DPYC™, and Don't Pester Your Customer™ are trademarks of Lonnie VanZandt. See the [TRADEMARKS.md](https://github.com/lonniev/dpyc-community/blob/main/TRADEMARKS.md) in the dpyc-community repository for usage guidelines.
 
+TheBrain and PersonalBrain are trademarks of TheBrain Technologies LP. thebrain-mcp is an independent connector. It uses no TheBrain logo.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
