@@ -20,6 +20,11 @@ It answers both API versions: v1 at the unversioned paths, v2 under ``/v2/``.
   already attached answers 409 ``UrlAlreadyAttached`` with its ``attachmentId``.
   Both versions move a link end or change its relation with a one-path PATCH, and
   a ``relation`` 2 link to a type sets the thought's type.
+* **Holes in the index.** On a large brain the index permanently lacks some thoughts
+  (and some notes) however long you wait; a real write to the thought's name, or a note
+  re-save, gets it indexed. ``unindexed_names`` / ``unindexed_notes`` hold those ids.
+  Note text is searchable in full-text mode (a type-3 attachment hit on the Notes.md
+  attachment, as live), and a v2 note save turns CRLF into LF.
 * **Faults.** ``inject()`` answers a matching request with a status (5xx, 429 with
   ``Retry-After``…) or raises an httpx transport exception, either before the write
   commits or after it (a timeout on a write that landed).
@@ -95,6 +100,8 @@ class FakeBrain:
         self._log: list[tuple[float, Callable[[_State], None]]] = []
         self._seeded = 0
         self.notes: dict[str, str] = {}
+        self.unindexed_names: set[str] = set()
+        self.unindexed_notes: set[str] = set()
         self.attachments: dict[str, dict[str, Any]] = {}
         self.modifications: list[dict[str, Any]] = []
         self.undeletable_links: set[str] = set()
@@ -372,7 +379,7 @@ class FakeBrain:
     def _get_by_name(self, request: httpx.Request, b: str) -> httpx.Response:
         name = self._query(request).get("nameExact", "")
         for thought in self._view(self.index_lag).thoughts.values():
-            if thought["name"] == name:
+            if thought["name"] == name and thought["id"] not in self.unindexed_names:
                 return self._json(thought)  # the API answers the FIRST match only
         return self._missing()
 
@@ -416,6 +423,8 @@ class FakeBrain:
         self._commit(lambda s: s.thoughts.get(t, {}).update(changes, modificationDateTime=stamp))
         if "name" in changes:
             self._log_mod(t, THOUGHT, CHANGED_NAME, old=thought["name"], new=changes["name"])
+            if changes["name"] != thought["name"]:
+                self.unindexed_names.discard(t)  # only a real change reaches the index
         if "typeId" in changes:
             self._log_mod(t, THOUGHT, SET_TYPE, new=changes["typeId"])
         return self._ok()
@@ -467,8 +476,17 @@ class FakeBrain:
             "activeThought": active, "parents": parents, "children": children,
             "jumps": jumps, "siblings": siblings, "tags": [], "type": type_thought,
             "links": touching,
-            "attachments": [a for a in self.attachments.values() if a["sourceId"] == t],
+            "attachments": [a for a in self.attachments.values() if a["sourceId"] == t]
+                           + self._notes_attachment(t),
         })
+
+    def _notes_attachment(self, t: str) -> list[dict[str, Any]]:
+        """A thought that has a note carries a Notes.md attachment, as live."""
+        if not self.notes.get(t):
+            return []
+        return [{"id": _notes_id(t), "brainId": BRAIN_ID, "sourceId": t, "sourceType": THOUGHT,
+                 "name": None, "type": 1, "location": "Notes.md", "isNotes": True,
+                 "dataLength": len(self.notes[t]), "creationDateTime": self._stamp()}]
 
     def _search(self, request: httpx.Request, b: str) -> httpx.Response:
         q = self._query(request)
@@ -477,9 +495,14 @@ class FakeBrain:
         hits = []
         for thought in self._view(self.index_lag).thoughts.values():
             haystack = [thought["name"]] if names_only else [thought["name"], thought["label"] or ""]
-            if any(needle in text.casefold() for text in haystack):
+            if thought["id"] not in self.unindexed_names and any(
+                    needle in text.casefold() for text in haystack):
                 hits.append({"searchResultType": 1, "sourceThought": thought,
                              "name": thought["name"], "attachmentId": ZERO_GUID})
+            if (not names_only and thought["id"] not in self.unindexed_notes
+                    and needle in self.notes.get(thought["id"], "").casefold()):
+                hits.append({"searchResultType": 3, "sourceThought": thought,
+                             "name": thought["name"], "attachmentId": _notes_id(thought["id"])})
         return self._json(hits[: int(q.get("maxResults", "30"))])
 
     # ------------------------------------------------------------------ links
@@ -566,7 +589,9 @@ class FakeBrain:
     def _update_note(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         if t not in self.thoughts:
             return self._missing()
-        self.notes[t] = json.loads(request.content)["markdown"]
+        markdown = json.loads(request.content)["markdown"]
+        self.notes[t] = markdown.replace("\r\n", "\n") if self.version == "v2" else markdown
+        self.unindexed_notes.discard(t)
         return self._ok()
 
     def _append_note(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
@@ -617,6 +642,10 @@ class FakeBrain:
 
     def _list_attachments(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         return self._json([a for a in self.attachments.values() if a["sourceId"] == t])
+
+
+def _notes_id(thought_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"notes/{thought_id}"))
 
 
 def _same_url(x: str, y: str) -> bool:

@@ -70,8 +70,8 @@ mcp = FastMCP(
         "This server provides both a high-level query language (BrainQuery/BQL via brain_query) "
         "and low-level tools for direct API access. Use them together:\n\n"
         "1. brain_query (BQL) — primary tool for pattern-based CRUD.\n"
-        "2. get_thought_by_name — fast exact-name lookup (⚠️ index-backed: new or renamed names take up to ~10 s to appear; misses are not proof of absence)\n"
-        "3. search_thoughts — full-text keyword search (⚠️ index-backed: up to ~10 s behind writes, possibly incomplete on large brains)\n"
+        "2. get_thought_by_name — fast exact-name lookup (⚠️ index-backed: new or renamed names take up to ~10 s to appear, and on a large brain whole days of older thoughts are permanently missing from it; a miss is never proof of absence)\n"
+        "3. search_thoughts — full-text keyword search (⚠️ index-backed: up to ~10 s behind writes, and on a large brain it permanently lacks many thoughts and notes, so an empty result proves nothing)\n"
         "4. get_thought_graph / get_thought_graph_paginated — traverse connections (trails writes by under a second)\n"
         "5. create_or_update_note, append_to_note, list_attachments — note/attachment ops\n"
         "6. create_thought, create_link, etc. — direct CRUD\n\n"
@@ -86,7 +86,9 @@ mcp = FastMCP(
         "- **Lagging:** measured on 2026-12-08, get_thought_graph(_paginated) trails writes by "
         "under a second (0.3-0.5 s), while get_thought_by_name and search_thoughts read an index "
         "that shows a new or renamed name only after a few seconds (median 3-7 s, worst seen "
-        "8 s, documented ceiling 15 s). The index may also be incomplete on large brains. "
+        "8 s, documented ceiling 15 s). On a large brain the index also has lasting holes: "
+        "whole days of thoughts (measured: about half of those made in 2026) and some notes "
+        "are never found by name or search, however long you wait. "
         "Treat all three as lookups of established structure and older IDs — not as "
         "confirmation of a recent change, and never infer a thought is absent from an empty "
         "name/search result. Confirm by ID with get_thought or via get_modifications instead.\n"
@@ -502,9 +504,12 @@ async def get_thought_by_name(
 
     ⚠️ NOT AUTHORITATIVE. Backed by the vendor's name index. It shows a new or renamed
     name only after a few seconds (median 3-7 s, worst seen 8 s, documented ceiling 15 s;
-    this session's own recent writes are merged in), and is known to be incomplete on large
-    brains (upstream: TheBrainTech/thebrain-api-quickstart-python#1):
-    a hit is real, but a MISS is NOT proof the thought is absent. Never conclude a
+    this session's own recent writes are merged in). On a large brain it also has lasting
+    holes, not just lag: measured on a 12,558-thought brain, it found 99% of thoughts made
+    2009-2025 but only about half of those made in 2026, and waiting never fills a hole
+    (upstream: TheBrainTech/thebrain-api-quickstart-python#1; the operator can repair a
+    brain with scripts/reindex_brain.py, see docs/upstream-limitations.md).
+    A hit is real, but a MISS is NOT proof the thought is absent. Never conclude a
     thought does not exist from a null result here — verify by ID with get_thought, or
     by graph traversal from a known neighbour, before creating a duplicate.
 
@@ -584,11 +589,13 @@ async def search_thoughts(
     """Full-text search across thought names and content. Requires npub for credit billing.
 
     ⚠️ NOT AUTHORITATIVE. Backed by the vendor's search index, which shows a new or renamed
-    name only after a few seconds (median 3-7 s, worst seen 8 s, documented ceiling 15 s) and
-    is incomplete on large brains (upstream:
-    TheBrainTech/thebrain-api-quickstart-python#1) — there it returns
-    empty for the majority of thoughts that provably exist. A hit is real; an empty
-    result is NOT proof of absence. Use for discovery of older/established thoughts, not
+    name only after a few seconds (median 3-7 s, worst seen 8 s, documented ceiling 15 s). On
+    a large brain it also has lasting holes, not just lag: whole days of thoughts and some
+    notes are never returned, however long you wait (measured on a 12,558-thought brain:
+    names found for 99% of thoughts made 2009-2025 but only about half of those made in
+    2026; upstream: TheBrainTech/thebrain-api-quickstart-python#1; the operator can repair a
+    brain with scripts/reindex_brain.py, see docs/upstream-limitations.md). A hit is real;
+    an empty result is NOT proof of absence. Use for discovery of older/established thoughts, not
     as an existence check — verify by ID with get_thought before acting on "not found".
 
     Args:
@@ -989,9 +996,10 @@ async def brain_query(
     SET, MERGE, DELETE, and RETURN.
 
     ⚠️ Name-based matching (MATCH by name, WHERE CONTAINS/STARTS WITH/=~) resolves through
-    the vendor's search/name index, which is incomplete on large brains
-    (TheBrainTech/thebrain-api-quickstart-python#1): a query may fail to match a thought
-    that provably exists. An empty match set is NOT proof of absence — do not CREATE/MERGE a
+    the vendor's search/name index, which on a large brain has lasting holes, not just lag
+    (TheBrainTech/thebrain-api-quickstart-python#1; measured: about half of the thoughts made
+    in 2026 on a 12,558-thought brain are missing from it): a query may fail to match a
+    thought that provably exists, however long you wait. An empty match set is NOT proof of absence — do not CREATE/MERGE a
     node on the assumption it is missing without an ID-based check (get_thought). Matching by
     ID is reliable; matching by name inherits the index's blind spots.
 

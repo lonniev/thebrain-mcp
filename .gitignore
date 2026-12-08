@@ -37,10 +37,13 @@ coverage/
 Thumbs.db
 
 # Scripts (local) — except the changelog fold, which the convention ships,
-# and the consistency probe, which its tests and docs use
+# the consistency probe and the reindex script, which their tests and docs use (and the
+# helpers they share)
 scripts/*
 !scripts/changelog.py
 !scripts/probe_consistency.py
+!scripts/reindex_brain.py
+!scripts/_thebrain_cli.py
 
 # Temporary files
 tmp/

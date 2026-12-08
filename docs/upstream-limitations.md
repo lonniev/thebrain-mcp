@@ -56,29 +56,134 @@ all agents share the operator's key. Peer discovery is therefore by **time + con
 author. True per-agent attribution would require *us* to stamp the acting agent's npub into a
 label / note / link-name convention on every write (deferred — see below).
 
-## 2. The search / name index trails writes by seconds, and is incomplete on large brains
+## 2. The search / name index trails writes by seconds, and on a large brain it has lasting holes
 
-**Measured 2026-12-08 (§5), on a 10-thought brain:** `nameExact` and names-only search showed
-a create after a median of 2.7–5.2 s (max 5.9 s) and a rename after a median of 5.9–7.3 s
-(max 8.3 s), always within the vendor's documented 15 s. A delete left the old name findable
-for under a second to about two seconds. Nothing was missed. The rename's old name vanished
-from `nameExact` within 1 s. So **expect a new or renamed name to be invisible to name
-lookup and search for up to about 10 s** (the server's 15 s `INDEX_LAG_SECONDS` still covers it).
+Two different things, which an earlier version of this note ran together:
 
-The larger problem below was not tested, because the measured brain is tiny:
+1. **Lag (small brains, and for new writes).** Measured 2026-12-08 (§5) on a 10-thought
+   brain: `nameExact` and names-only search showed a create after a median of 2.7–5.2 s (max
+   5.9 s) and a rename after a median of 5.9–7.3 s (max 8.3 s), within the vendor's
+   documented 15 s. A delete left the old name findable for up to about two seconds. So
+   expect a new or renamed name to be invisible to lookup and search for up to about 10 s
+   (the server's 15 s `INDEX_LAG_SECONDS` covers it).
+2. **Holes (large brains).** On a large brain the index **permanently lacks** many thoughts
+   and notes: waiting does not help. See "The index has holes" below. The 10-thought vault
+   could not show this, which is why the first version of this note said the large-brain
+   problem was "not tested" and described only lag.
 
-`GET /search/{brainId}` and the `nameExact` parameter return empty/404 for the majority of
-thoughts in a large brain, even though those thoughts are reachable by ID and by graph
-traversal.
+`GET /search/{brainId}` and the `nameExact` parameter return empty/404 for many thoughts in
+a large brain, even though those thoughts are reachable by ID and by graph traversal.
 
 - Upstream: [TheBrainTech/thebrain-api-quickstart-python#1](https://github.com/TheBrainTech/thebrain-api-quickstart-python/issues/1)
 - Affects `get_thought_by_name`, `search_thoughts`, wikilink name-resolution, and BQL
   name-based matching (all inherit the index).
 
-**Rule:** a name hit is real, but a **miss is not proof of absence**. Never create a
-duplicate node because a name lookup came back empty — verify by ID or by traversing from a
-known neighbour first. (This false-negative is what caused a duplicate-stub creation in
-issue #188.)
+**Rule:** a name hit is real, but a **miss is not proof of absence**, and on a large brain
+it is not even a sign that the thought is new. Never create a duplicate node because a name
+lookup came back empty — verify by ID or by traversing from a known neighbour first. (This
+false-negative is what caused a duplicate-stub creation in issue #188.)
+
+### The index has holes
+
+Measured 2026-12-08 on "My Thoughts" (12,558 thoughts), read-only. A breadth-first graph walk
+from the home thought gave a sample of 1,783 thoughts, and each was looked up with
+`nameExact` under its exact name:
+
+| created | found by `nameExact` |
+|---|---|
+| 2009–2025 | 1,257 of 1,273 (99%) |
+| 2026-01 to 2026-06-06 | 158 of 275 (57%) |
+| 2026-06-07 to 2026-12-08 | 99 of 235 (42%) |
+
+What the measurements showed:
+
+- **The holes follow dates.** A whole day of thoughts is either all found or all missing,
+  which suggests something that went wrong in the past (an indexing job that stopped, or a
+  restore) rather than random loss. The cause is not known.
+- **They do not close by themselves.** An untouched control thought was still missing ten
+  minutes after the others had been fixed.
+- **Notes have holes too.** Full-text search found notes last modified on Dec 3 and Dec 8,
+  and did not find notes last modified on June 16 (search hits on a note come back as type 3,
+  "attachment", with the Notes.md attachment id). Link labels never appear in search results.
+- **A real write puts a thought back.** Renaming "John Walsh" to "Mr John Walsh" and back
+  made it findable by `nameExact`, names-only search and full-text search within 5 s, and it
+  was still findable 10 minutes later. Reading both versions back showed the thought
+  identical except for its modification time. An untouched control thought stayed missing.
+  Re-saving a note through `POST /notes/{brain}/{thought}/update` got the note indexed
+  within 22 s.
+- **An identical write does nothing.** A PATCH that sets a name or label to the value it
+  already has answers 200 but registers no modification and no change-log entry, and the
+  thought is not re-indexed. The rename has to be a real change.
+
+### Putting thoughts back into the index: `scripts/reindex_brain.py`
+
+The script does that rename-and-revert for every thought the index can't find, and with
+`--notes` the note re-save for every note it can't find. It talks to the TheBrain API
+directly (through this repo's client: retries, 429 handling, API v2 by default), not through
+the MCP server, and is meant to run on your own machine for hours, behind other work:
+
+    uv run python scripts/reindex_brain.py --dry-run --limit 20   # look first; writes nothing
+    uv run python scripts/reindex_brain.py --notes                # do it
+    uv run python scripts/reindex_brain.py --notes --resume       # pick up after a stop
+
+Options: `--brain-id` (default `THEBRAIN_BRAIN_ID`, else the only brain the key sees),
+`--dry-run`, `--limit N` (stop after N tickles, a tickle being one rename-and-revert or one
+note re-save), `--rate` (seconds before each API call, default 1), `--state-dir` (default
+`~/.thebrain-reindex`), `--resume`, `--notes`, `--no-verify`, `--api-version`.
+
+The key is read from `THEBRAIN_API_KEY`, else from the macOS Keychain item with service name
+`thebrain-api` (`security add-generic-password -s thebrain-api -a "$USER" -w` prompts for it).
+It is never printed or logged.
+
+How it works:
+
+- **Walk.** Breadth-first from the brain's home thought over parents, children, jumps, tags
+  and type (siblings come through the parents). It does not use the change log, which only
+  keeps the most recent 1,000 entries. A thought nothing reachable links to is not visited;
+  a finished run prints `not_reachable_from_home` (the brain's own thought count minus
+  those walked). It makes one request every `--rate` seconds (default 1), about two per
+  thought, or about four with `--notes`. A live dry run with `--notes` on 2026-12-08 checked
+  219 thoughts in 806 s (3.7 s each), so 12,500 thoughts would take about 13 hours at the
+  default rate (about 7 without `--notes`). Lower `--rate` to go faster; TheBrain answers
+  429 when pushed, which the script waits out.
+- **Names.** Each thought is looked up with `nameExact` under the exact name read from the
+  graph. If our thought isn't in the answer, it is renamed to `Mr <name>`, then back to
+  exactly the original, and the original is confirmed by reading it back by id. Thoughts the
+  index already finds are not written to. An empty name is skipped (nothing to look up).
+  A name too long for the prefix (over 1,021 characters; names over 1,024 are refused) loses
+  its last character instead of gaining a prefix, and gets it back. When another thought has
+  the same name, `nameExact` may answer that one (it answers the first match), so
+  names-only search settles whether ours is indexed.
+- **Notes (`--notes`).** The note's markdown is read, and up to three words are searched for
+  in full text: words of at least 7 letters that appear once in the note, are not in a short
+  list of common long words or in the thought's name, and are not part of a URL or link
+  target. The longest are used, so they are likely to be rare, because a common word fills
+  the capped result list (100) without our note. If any search shows this thought's note, it
+  is indexed. If none does and at least one search came back with fewer than 100 results,
+  the note is missing and is re-saved unchanged. If every search came back full, it is
+  "inconclusive" and left alone. A note with no such word is skipped. The re-save is read
+  back and compared (line endings and surrounding whitespace aside); a note that read
+  differently is written again from a backup file. TheBrain's note save turns CRLF into LF,
+  which is accepted.
+- **Crash safety.** The original name (or the path of the note's backup) is written to
+  `journal.jsonl` and fsynced before the first write to that thought. At start-up, before
+  anything else, each entry not marked restored is put right: the thought is read by id and,
+  if it still has the temporary name, renamed back. A thought someone else renamed in the
+  meantime is left as it is. If a revert can't be made, the run stops with the entry still
+  open.
+- **State.** `--state-dir/<brain-id>/` holds `journal.jsonl`, `progress.jsonl` (one line per
+  thought handled, which `--resume` continues from; a run without `--resume` sets the old
+  file aside and starts over) and `note-backups/`. A dry run writes nothing, there or to
+  the brain; it only reports unfinished journal entries. Only one run at a time can use a
+  state directory.
+- **Afterwards.** Unless `--no-verify`, it waits 15 s and asks the index again about what it
+  wrote, and reports `verify_*_findable` and `verify_still_missing`.
+
+What it doesn't know: whether rewriting the markdown of a note that holds rich content
+(tables, images) loses anything. The check compares what comes back with what was sent and
+restores from the backup if it differs, but it was tested on plain notes. Try `--limit` first.
+It renames types and tags too, briefly. If the desktop app is syncing at that moment it may
+see the temporary name for a second or two.
 
 ## 3. Desktop-synced links cannot be deleted via the API (a hard write limit)
 
@@ -196,8 +301,9 @@ What it says:
   details body on both).
 
 Limits: a 10-thought brain on a quiet day, 3 samples per cell, one run per version (plus
-the earlier v1 runs). A large brain, a busy API and a desktop-synced brain were not
-measured. The probe backs off on HTTP 429, which it hit when polling at 0.25 s, so the
+the earlier v1 runs). A busy API and a desktop-synced brain were not measured. A large brain
+was measured separately, and for the index it is a different story: lasting holes, not lag
+(§2, "The index has holes"). The probe backs off on HTTP 429, which it hit when polling at 0.25 s, so the
 default poll is now 0.5 s.
 
 ### Re-measuring

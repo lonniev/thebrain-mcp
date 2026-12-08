@@ -4,22 +4,12 @@ The fake's lags are known, so the probe must measure them back; and it must
 refuse any brain but the named scratch brain before writing anything.
 """
 
-import importlib.util
-import sys
-from pathlib import Path
-
+import probe_consistency
 import pytest
 
 from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from thebrain_mcp.api.client import TheBrainAPI
 from thebrain_mcp.api.retry import RetryPolicy
-
-_spec = importlib.util.spec_from_file_location(
-    "probe_consistency", Path(__file__).parent.parent / "scripts" / "probe_consistency.py"
-)
-probe_consistency = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = probe_consistency  # dataclasses resolve annotations through it
-_spec.loader.exec_module(probe_consistency)
 
 SCRATCH = "Fake Brain"
 

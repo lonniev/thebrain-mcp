@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import statistics
 import sys
 import time
@@ -35,6 +34,14 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from _thebrain_cli import (
+    NO_KEY_MESSAGE,
+    RATE_LIMIT_PAUSE_SECONDS,
+    RATE_LIMIT_PAUSES,
+    outwait_rate_limit,
+    resolve_api_key,
+)
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError, TheBrainNotFoundError
 from thebrain_mcp.api.errors import TheBrainRateLimitedError
@@ -283,10 +290,6 @@ async def _link_between(reader: TheBrainAPI, brain_id: str, a: str, b: str) -> b
     return await reader.get_link_between(brain_id, a, b) is not None
 
 
-RATE_LIMIT_PAUSES = 5
-RATE_LIMIT_PAUSE_SECONDS = 5.0
-
-
 async def _delete_missing(
     writer: TheBrainAPI, brain_id: str, clock: Clock
 ) -> dict[str, Any]:
@@ -307,19 +310,14 @@ async def _clean_up(
     writer: TheBrainAPI, brain_id: str, thought_id: str, results: Results, clock: Clock
 ) -> None:
     """Delete a thought the probe made, outwaiting rate limits so nothing is left behind."""
-    for attempt in range(RATE_LIMIT_PAUSES):
-        try:
-            await writer.delete_thought(brain_id, thought_id)
-        except TheBrainNotFoundError:
-            return
-        except TheBrainRateLimitedError:
-            if attempt < RATE_LIMIT_PAUSES - 1:
-                await clock.sleep(RATE_LIMIT_PAUSE_SECONDS)
-                continue
-            results.cleanup_failures.append(f"{thought_id}: rate limited")
-        except TheBrainAPIError as e:
-            results.cleanup_failures.append(f"{thought_id}: {e}")
-        return
+    try:
+        await outwait_rate_limit(lambda: writer.delete_thought(brain_id, thought_id), clock.sleep)
+    except TheBrainNotFoundError:
+        pass
+    except TheBrainRateLimitedError:
+        results.cleanup_failures.append(f"{thought_id}: rate limited")
+    except TheBrainAPIError as e:
+        results.cleanup_failures.append(f"{thought_id}: {e}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -335,9 +333,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-version", choices=("v1", "v2"), default="v2")
     parser.add_argument("--markdown", action="store_true", help="print a table for the docs")
     args = parser.parse_args(argv)
-    api_key = os.environ.get("THEBRAIN_API_KEY")
+    api_key = resolve_api_key()
     if not api_key:
-        parser.error("set THEBRAIN_API_KEY")
+        parser.error(NO_KEY_MESSAGE)
 
     async def run() -> Results:
         def client() -> TheBrainAPI:
