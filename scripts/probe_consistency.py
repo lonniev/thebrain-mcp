@@ -61,6 +61,7 @@ class Clock:
 class Results:
     """Seconds until each read path showed each write (None: not within the timeout)."""
 
+    api_version: str = ""
     lags: dict[str, dict[str, list[float | None]]] = field(default_factory=dict)
     delete_missing: dict[str, Any] = field(default_factory=dict)
     cleanup_failures: list[str] = field(default_factory=list)
@@ -82,6 +83,7 @@ class Results:
                     "max": max(seen) if seen else None,
                 }
         return {
+            "api_version": self.api_version,
             "lag_seconds": out,
             "delete_missing_thought": self.delete_missing,
             "cleanup_failures": self.cleanup_failures,
@@ -178,7 +180,7 @@ async def probe(
     """Run the probe. *writer* writes; *reader* (which writes nothing) observes."""
     clock = clock or Clock()
     await guard(reader, brain_id, scratch_name, max_thoughts)
-    results = Results()
+    results = Results(api_version=writer.api_version)
     tag = uuid.uuid4().hex[:8]
     made: list[str] = []
     try:
@@ -275,7 +277,9 @@ async def _link_between(reader: TheBrainAPI, brain_id: str, a: str, b: str) -> b
 
 async def _delete_missing(writer: TheBrainAPI, brain_id: str) -> dict[str, Any]:
     """What TheBrain answers, raw and unretried, to deleting a thought that isn't there."""
-    response = await writer.client.request("DELETE", f"/thoughts/{brain_id}/{uuid.uuid4()}")
+    response = await writer.client.request(
+        "DELETE", writer.path(f"/thoughts/{brain_id}/{uuid.uuid4()}")
+    )
     return {"status": response.status_code, "body": response.text[:300]}
 
 
@@ -296,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--max-thoughts", type=int, default=200)
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--api-version", choices=("v1", "v2"), default="v2")
     parser.add_argument("--markdown", action="store_true", help="print a table for the docs")
     args = parser.parse_args(argv)
     api_key = os.environ.get("THEBRAIN_API_KEY")
@@ -303,7 +308,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("set THEBRAIN_API_KEY")
 
     async def run() -> Results:
-        async with TheBrainAPI(api_key) as writer, TheBrainAPI(api_key) as reader:
+        def client() -> TheBrainAPI:
+            return TheBrainAPI(api_key, api_version=args.api_version)
+
+        async with client() as writer, client() as reader:
             return await probe(
                 writer, reader, args.brain_id, args.scratch_brain_name,
                 rounds=args.rounds, max_thoughts=args.max_thoughts,
