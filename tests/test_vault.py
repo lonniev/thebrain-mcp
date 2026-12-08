@@ -1,7 +1,11 @@
 """Tests for session management (vault.py)."""
 
+import asyncio
 import time
 
+import pytest
+
+from thebrain_mcp import vault
 from thebrain_mcp.vault import (
     SESSION_TTL_SECONDS,
     UserSession,
@@ -83,3 +87,66 @@ class TestUserSession:
             created_at=time.time() - 42,
         )
         assert 41 <= session.age_seconds <= 43
+
+
+# ---------------------------------------------------------------------------
+# Client lifecycle: a session's client is closed once nothing should use it
+# ---------------------------------------------------------------------------
+
+
+def _expire(user_id: str) -> None:
+    session, _ = _sessions._entries[user_id]
+    _sessions._entries[user_id] = (session, time.time() - SESSION_TTL_SECONDS - 1)
+
+
+def _closed(session: UserSession) -> bool:
+    return session.api_client.client.is_closed
+
+
+class TestClientLifecycle:
+    def setup_method(self) -> None:
+        for user_id in list(vault._clients):
+            clear_session(user_id)
+        _sessions.clear_all()
+
+    def test_replacing_a_session_closes_the_old_client(self) -> None:
+        old = set_session("user1", "key", "brain")
+        new = set_session("user1", "key2", "brain")
+
+        assert _closed(old)
+        assert not _closed(new)
+
+    def test_clearing_a_session_closes_its_client(self) -> None:
+        session = set_session("user1", "key", "brain")
+        clear_session("user1")
+
+        assert _closed(session)
+
+    def test_an_expired_session_closes_its_client_when_next_looked_up(self) -> None:
+        session = set_session("user1", "key", "brain")
+        _expire("user1")
+
+        assert get_session("user1") is None
+        assert _closed(session)
+
+    def test_a_new_session_closes_other_users_expired_clients(self) -> None:
+        stale = set_session("user1", "key", "brain")
+        _expire("user1")
+
+        fresh = set_session("user2", "key", "brain")
+
+        assert _closed(stale)
+        assert not _closed(fresh)
+
+    async def test_inside_the_event_loop_the_close_waits_out_the_grace_period(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(vault, "CLIENT_CLOSE_GRACE_SECONDS", 0.05)
+        old = set_session("user1", "key", "brain")
+        set_session("user1", "key2", "brain")
+
+        assert not _closed(old), "a call that fetched the old client may still be running"
+        await asyncio.sleep(0.1)
+        await asyncio.gather(*vault._closing)
+
+        assert _closed(old)

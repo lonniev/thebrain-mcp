@@ -1,8 +1,12 @@
 """TheBrain API client using httpx."""
 
+import http.cookiejar
 import json
 import mimetypes
 import re
+from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,9 +51,92 @@ def _field_needs_entity_repair(value: str) -> bool:
 
 
 class TheBrainAPIError(Exception):
-    """TheBrain API error."""
+    """TheBrain API error.
 
-    pass
+    Subclasses say what kind of failure it was so callers can branch on type;
+    every subclass keeps the message the flat error always carried.
+    """
+
+
+class TheBrainHTTPError(TheBrainAPIError):
+    """TheBrain answered with an HTTP error status."""
+
+    def __init__(self, message: str, *, status: int, method: str, endpoint: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.method = method
+        self.endpoint = endpoint
+
+
+class TheBrainNotFoundError(TheBrainHTTPError):
+    """HTTP 404: the thought, link, note or attachment is not there."""
+
+
+class TheBrainRateLimitedError(TheBrainHTTPError):
+    """HTTP 429, with the server's Retry-After in seconds when it sent one."""
+
+    def __init__(self, message: str, *, retry_after: float | None, **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.retry_after = retry_after
+
+
+class TheBrainUpstreamError(TheBrainHTTPError):
+    """HTTP 5xx: a fault inside TheBrain's hosted API."""
+
+
+class TheBrainTransportError(TheBrainAPIError):
+    """The exchange failed below HTTP: connect, timeout, or a dropped connection.
+
+    ``maybe_sent`` is False only when the failure happened before the request
+    could have left this process (no connection, or no free pool slot), so the
+    server cannot have acted on it. Otherwise it may have been applied.
+    """
+
+    def __init__(self, message: str, *, maybe_sent: bool) -> None:
+        super().__init__(message)
+        self.maybe_sent = maybe_sent
+
+
+# httpx failures raised before any request byte is written.
+_UNSENT_FAULTS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def _http_error(method: str, endpoint: str, exc: httpx.HTTPStatusError) -> TheBrainHTTPError:
+    """Type an upstream HTTP error, keeping the :func:`_format_http_error` message."""
+    status = exc.response.status_code
+    message = _format_http_error(method, endpoint, exc)
+    where = {"status": status, "method": method, "endpoint": endpoint}
+    if status == 404:
+        return TheBrainNotFoundError(message, **where)
+    if status == 429:
+        retry_after = _retry_after_seconds(exc.response.headers.get("retry-after"))
+        return TheBrainRateLimitedError(message, retry_after=retry_after, **where)
+    if status >= 500:
+        return TheBrainUpstreamError(message, **where)
+    return TheBrainHTTPError(message, **where)
+
+
+class _RejectAllCookies(http.cookiejar.DefaultCookiePolicy):
+    """Keep no cookies. api.bra.in sets Azure's ARRAffinity cookie, and replaying
+    it pins every call in a session to one App Service instance, so a bad
+    instance keeps failing that patron until the session expires."""
+
+    def set_ok(self, cookie: http.cookiejar.Cookie, request: Any) -> bool:
+        return False
 
 
 def _format_http_error(method: str, endpoint: str, exc: httpx.HTTPStatusError) -> str:
@@ -100,6 +187,7 @@ class TheBrainAPI:
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=30.0,
             transport=transport,
+            cookies=http.cookiejar.CookieJar(policy=_RejectAllCookies()),
         )
 
     async def close(self) -> None:
@@ -113,6 +201,42 @@ class TheBrainAPI:
     async def __aexit__(self, *args: Any) -> None:
         """Async context manager exit."""
         await self.close()
+
+    async def _send(
+        self,
+        method: str,
+        endpoint: str,
+        parse: Callable[[httpx.Response], Any],
+        *,
+        label: str | None = None,
+        **request: Any,
+    ) -> Any:
+        """Send one request and parse its answer, raising typed TheBrainAPIErrors.
+
+        Args:
+            method: HTTP method
+            endpoint: API endpoint
+            parse: Turns a successful response into the return value
+            label: Endpoint name used in error messages (defaults to endpoint)
+            **request: Passed to ``httpx.AsyncClient.request``
+
+        Raises:
+            TheBrainHTTPError: TheBrain answered with an error status
+            TheBrainTransportError: the exchange failed below HTTP
+            TheBrainAPIError: anything else, such as an unparseable answer
+        """
+        try:
+            response = await self.client.request(method=method, url=endpoint, **request)
+            response.raise_for_status()
+            return parse(response)
+        except httpx.HTTPStatusError as e:
+            raise _http_error(method, label or endpoint, e) from e
+        except httpx.TransportError as e:
+            raise TheBrainTransportError(
+                f"Request failed: {e}", maybe_sent=not isinstance(e, _UNSENT_FAULTS)
+            ) from e
+        except Exception as e:
+            raise TheBrainAPIError(f"Request failed: {e}") from e
 
     async def _request(
         self,
@@ -137,19 +261,9 @@ class TheBrainAPI:
         Raises:
             TheBrainAPIError: If request fails
         """
-        try:
-            response = await self.client.request(
-                method=method,
-                url=endpoint,
-                json=json_data,
-                files=files,
-                params=params,
-            )
-            response.raise_for_status()
 
-            # Handle different response types
+        def parse(response: httpx.Response) -> Any:
             content_type = response.headers.get("content-type", "")
-
             if "application/json" in content_type:
                 return response.json()
             elif method == "DELETE" or response.status_code == 204:
@@ -159,29 +273,25 @@ class TheBrainAPI:
             else:
                 return response.text
 
-        except httpx.HTTPStatusError as e:
-            raise TheBrainAPIError(_format_http_error(method, endpoint, e)) from e
-        except Exception as e:
-            raise TheBrainAPIError(f"Request failed: {str(e)}") from e
+        return await self._send(
+            method, endpoint, parse, json=json_data, files=files, params=params
+        )
 
     async def _patch(self, endpoint: str, operations: list[dict[str, Any]]) -> Any:
         """Send a JSON Patch request (bare array, application/json-patch+json)."""
-        try:
-            response = await self.client.request(
-                method="PATCH",
-                url=endpoint,
-                content=json.dumps(operations),
-                headers={"Content-Type": "application/json-patch+json"},
-            )
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "")
-            if "application/json" in content_type:
+
+        def parse(response: httpx.Response) -> Any:
+            if "application/json" in response.headers.get("content-type", ""):
                 return response.json()
             return response.text
-        except httpx.HTTPStatusError as e:
-            raise TheBrainAPIError(_format_http_error("PATCH", endpoint, e)) from e
-        except Exception as e:
-            raise TheBrainAPIError(f"Request failed: {str(e)}") from e
+
+        return await self._send(
+            "PATCH",
+            endpoint,
+            parse,
+            content=json.dumps(operations),
+            headers={"Content-Type": "application/json-patch+json"},
+        )
 
     # Brain Management
 
@@ -310,31 +420,34 @@ class TheBrainAPI:
         data = await self._request("GET", f"/search/{brain_id}", params=params)
         return [SearchResult.model_validate(result) for result in data]
 
+    async def _thoughts_named(self, brain_id: str, name_exact: str) -> list[Thought]:
+        """Every thought the nameExact lookup returns; [] when TheBrain answers 404."""
+        _validate_uuid(brain_id, "brain_id")
+
+        def parse(response: httpx.Response) -> list[Thought]:
+            data = response.json()
+            if isinstance(data, list):
+                return [Thought.model_validate(t) for t in data]
+            return [Thought.model_validate(data)]
+
+        try:
+            return await self._send(
+                "GET",
+                f"/thoughts/{brain_id}",
+                parse,
+                label=f"/thoughts/{brain_id}?nameExact",
+                params={"nameExact": name_exact},
+            )
+        except TheBrainNotFoundError:
+            return []
+
     async def get_thought_by_name(self, brain_id: str, name_exact: str) -> Thought | None:
         """Get the first thought matching the name exactly.
 
         Returns None if no thought matches (API returns 404).
         """
-        _validate_uuid(brain_id, "brain_id")
-        try:
-            response = await self.client.request(
-                method="GET",
-                url=f"/thoughts/{brain_id}",
-                params={"nameExact": name_exact},
-            )
-            if response.status_code == 404:
-                return None
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, list):
-                return Thought.model_validate(data[0]) if data else None
-            return Thought.model_validate(data)
-        except httpx.HTTPStatusError as e:
-            raise TheBrainAPIError(
-                _format_http_error("GET", f"/thoughts/{brain_id}?nameExact", e)
-            ) from e
-        except Exception as e:
-            raise TheBrainAPIError(f"Request failed: {str(e)}") from e
+        matches = await self._thoughts_named(brain_id, name_exact)
+        return matches[0] if matches else None
 
     async def get_thoughts_by_name(self, brain_id: str, name_exact: str) -> list[Thought]:
         """Get all thoughts matching the name exactly.
@@ -343,26 +456,7 @@ class TheBrainAPI:
         callers can detect ambiguity) instead of collapsing to the first match.
         Returns an empty list if no thought matches (API returns 404).
         """
-        _validate_uuid(brain_id, "brain_id")
-        try:
-            response = await self.client.request(
-                method="GET",
-                url=f"/thoughts/{brain_id}",
-                params={"nameExact": name_exact},
-            )
-            if response.status_code == 404:
-                return []
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, list):
-                return [Thought.model_validate(t) for t in data]
-            return [Thought.model_validate(data)]
-        except httpx.HTTPStatusError as e:
-            raise TheBrainAPIError(
-                _format_http_error("GET", f"/thoughts/{brain_id}?nameExact", e)
-            ) from e
-        except Exception as e:
-            raise TheBrainAPIError(f"Request failed: {str(e)}") from e
+        return await self._thoughts_named(brain_id, name_exact)
 
     async def get_types(self, brain_id: str) -> list[Thought]:
         """Get all thought types."""
