@@ -10,15 +10,14 @@ from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
 from thebrain_mcp.api.client import TheBrainAPIError
 
 
-async def test_quirk_affinity_cookie_is_kept_and_resent(brain_api, fake_brain: FakeBrain):
-    """D3: the ARRAffinity cookie from the first answer pins every later request
-    of this client to one Azure App Service instance."""
+async def test_affinity_cookie_is_not_kept(brain_api, fake_brain: FakeBrain):
+    """D3, fixed: api.bra.in sets Azure's ARRAffinity cookie on every answer. Replaying
+    it pinned every call in the hour-long session to one App Service instance."""
     await brain_api.get_thought(BRAIN_ID, HOME_ID)
     await brain_api.get_thought(BRAIN_ID, HOME_ID)
 
-    first, second = fake_brain.requests
-    assert "cookie" not in first.headers
-    assert second.headers["cookie"] == "ARRAffinity=instance-a"
+    assert all("cookie" not in r.headers for r in fake_brain.requests)
+    assert len(brain_api.client.cookies) == 0
 
 
 @pytest.mark.parametrize("fault", [httpx.ReadTimeout, httpx.ConnectError])
