@@ -11,7 +11,7 @@ from thebrain_mcp.api.client import (
 )
 from thebrain_mcp.api.recent import INDEX_LAG_SECONDS
 from thebrain_mcp.tools.idempotent import create_thought_once
-from thebrain_mcp.tools.morpher import reparent_confirmed, reparent_thought
+from thebrain_mcp.tools.morpher import reparent_confirmed, reparent_thought, retype_by_link
 from thebrain_mcp.tools.outcome import (
     ACCEPTED_PENDING,
     CONFIRMED,
@@ -306,12 +306,18 @@ async def update_thought_tool(
                         f"Could not read thought {thought_id} back to check its type change."
                     )
                 persisted = thought.type_id == type_id
+                if not persisted and (
+                    retyped := await retype_by_link(api, brain_id, thought_id, type_id)
+                ):
+                    persisted, confirmed = True, has_fields(retyped, updates)
+                    result["typeChangeVia"] = "type_link"
                 result["typeChangePersisted"] = persisted
                 if not persisted:
                     result["success"] = False
                     result["message"] = (
                         f"Thought {thought_id} type change did not persist: TheBrain "
-                        f"accepted the request to set type {type_id!r} but did not apply it."
+                        f"accepted the request to set type {type_id!r} but did not apply it, "
+                        "nor did a type link set it."
                     )
 
         # Reparent (optional) — reuse the morpher's link-surgery

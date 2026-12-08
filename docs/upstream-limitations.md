@@ -126,6 +126,32 @@ desktop app syncs, since desktop sync has resurrected API deletes.
 Paste the table into this section, with the date, and rewrite §1/§2 and the tool
 descriptions from it.
 
+## 6. API v2 (the default since this server moved to it)
+
+The client sends every call under `/v2/` (`THEBRAIN_API_VERSION=v1` returns to
+the unversioned v1 paths). Where v2 answers differently, the server either
+keeps v1's output or says so here:
+
+| Difference | v1 | v2 | What the server does |
+|---|---|---|---|
+| Times | zoneless UTC | UTC ending in `Z` | Reads both as zoneless UTC; outputs unchanged. |
+| Create with no `acType` | private | public | Sends `acType: 1` when the caller names none, so it stays private. |
+| Link thickness read | hundredths of a pixel, `-1` default | pixels, `null` default | Passed through: `get_link` reports v2's pixels. |
+| Note append | text added straight after the note | text starts a new paragraph unless it begins with a line break | Passed through: appends are now separated. |
+| URL already attached | attached again | 409 `UrlAlreadyAttached` with its id | Answers that attachment, with `alreadyAttached: true`. |
+| PATCH with a path it can't patch | applies the rest, 200 | 400, nothing applied | Passed through as an error. |
+| Name over 1024 characters | accepted | 400 | Passed through as an error. |
+
+Two documented writes (in both versions) are now used:
+
+- **One-PATCH reparent.** A thought with one parent link has that link's
+  `thoughtIdA` patched to the new parent; the link keeps its id, name and
+  colour (`moved_link_id`). Several parents, or a refused PATCH, fall back to
+  delete-and-create, including its abort for desktop-synced links (§3).
+- **Type-link retype.** When a `typeId` PATCH reads back unapplied (#187), a
+  `relation` 2 link from the thought to the type is posted, which sets the
+  type (`typeChangeVia` / `via: "type_link"`).
+
 ## Reliable-change tactic (for agents mutating the graph)
 
 Prefer **create-new + link-in-place + retire-old**, expressing the desired parent/type as

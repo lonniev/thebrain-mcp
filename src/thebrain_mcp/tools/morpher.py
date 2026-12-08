@@ -9,6 +9,7 @@ import logging
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.api.models import Thought
 from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, confirm_gone, poll
 from thebrain_mcp.tools.stats import change_confirmed, since_marker
 from thebrain_mcp.utils.constants import ModificationType
@@ -26,9 +27,11 @@ async def reparent_thought(
 ) -> dict[str, Any]:
     """Replace a thought's parent link(s) with a single new parent.
 
-    Deletes every existing parent child-link (relation==1) and creates one
-    new child-link from ``new_parent_id``. This *replaces* the parent — it
-    does not add an additional one.
+    A thought with one parent link has that link moved to ``new_parent_id``
+    with a single PATCH of its ``thoughtIdA`` (the link keeps its id, name and
+    colour). Otherwise, or if that PATCH fails, every existing parent
+    child-link (relation==1) is deleted and one new child-link is created from
+    ``new_parent_id``. This *replaces* the parent — it does not add another.
 
     TheBrain records a thought's type as a child-link from the type thought,
     so the type shows up among the graph's parents. That link is left alone:
@@ -45,7 +48,8 @@ async def reparent_thought(
 
     Returns:
         Reparent-info dict: ``old_parents``, ``new_parent_id``,
-        ``deleted_links``, and ``created_link_id``.
+        ``deleted_links``, ``created_link_id`` and ``moved_link_id`` (the
+        link a one-PATCH move kept; None when the links were replaced).
 
     Raises:
         TheBrainAPIError: if any existing parent link cannot be deleted, or
@@ -73,6 +77,22 @@ async def reparent_thought(
         and link.thought_id_a in parent_ids
         and link.thought_id_b == thought_id
     ]
+
+    if len(parent_links) == 1:
+        (only,) = parent_links
+        try:
+            await api.update_link(brain_id, only.id, {"thoughtIdA": new_parent_id})
+        except TheBrainAPIError as e:
+            # Whether or not it landed, replacing the link below ends the same way.
+            logger.warning("Moving link %s failed; replacing it instead: %s", only.id, e)
+        else:
+            return {
+                "old_parents": old_parents,
+                "new_parent_id": new_parent_id,
+                "deleted_links": [],
+                "created_link_id": None,
+                "moved_link_id": only.id,
+            }
 
     # Phase 1 — try to delete every old parent link, tracking which genuinely
     # deleted (candidates for rollback), which were ghosts (already gone), and
@@ -128,6 +148,7 @@ async def reparent_thought(
         "new_parent_id": new_parent_id,
         "deleted_links": deleted_link_ids,
         "created_link_id": new_link.get("id"),
+        "moved_link_id": None,
     }
 
 
@@ -165,9 +186,37 @@ async def retype_persisted(
     return persisted
 
 
+async def retype_by_link(
+    api: TheBrainAPI, brain_id: str, thought_id: str, type_id: str
+) -> Thought | None:
+    """Set a thought's type with a type link, for when a PATCH of ``typeId`` didn't.
+
+    POSTing a ``relation`` 2 link from the thought to a type thought sets the
+    thought's type, replacing the one it had (documented in API v1 and v2).
+    Called only after a PATCH retype was refused (issue #187).
+
+    Returns:
+        The thought read back with the new type, or None if it still lacks it
+        (or the link could not be posted).
+    """
+    try:
+        await api.create_link(
+            brain_id, {"thoughtIdA": thought_id, "thoughtIdB": type_id, "relation": 2}
+        )
+    except TheBrainAPIError as e:
+        logger.warning("Type link %s -> %s failed: %s", thought_id, type_id, e)
+        return None
+    thought, persisted = await poll(
+        api,
+        lambda: api.get_thought(brain_id, thought_id),
+        lambda t: t.type_id == type_id,
+    )
+    return thought if persisted else None
+
+
 async def reparent_confirmed(api: TheBrainAPI, brain_id: str, reparent: dict[str, Any]) -> bool:
     """Whether reads by id show the new parent link and none of the old ones."""
-    new_link_id = reparent["created_link_id"]
+    new_link_id = reparent["moved_link_id"] or reparent["created_link_id"]
     if new_link_id is None:
         return False
     _, linked = await poll(
@@ -249,12 +298,16 @@ async def morpher_tool(
             "new_type_id": new_type_id,
             "persisted": persisted,
         }
+        if not persisted and await retype_by_link(api, brain_id, thought_id, new_type_id):
+            result["retype"].update(persisted=True, via="type_link")
+            persisted = True
         if not persisted:
             result["success"] = False
             result["error"] = (
                 f"Retype did not persist: thought {thought_id} still has type "
                 f"{old_type_id!r} after a request to set {new_type_id!r}. TheBrain "
-                "accepted the request but did not apply the type change."
+                "accepted the request but did not apply the type change, nor did "
+                "a type link set it."
             )
 
     if result["success"]:

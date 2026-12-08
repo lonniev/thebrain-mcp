@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from tollbooth.session_cache import SessionCache
 
 from thebrain_mcp.api.client import TheBrainAPI  # noqa: F401 — re-exported
+from thebrain_mcp.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +129,7 @@ def set_session(user_id: str, api_key: str, brain_id: str) -> UserSession:
     The replaced client, and those of any other expired sessions, are closed.
     """
     _retire_client(user_id)
-    client = TheBrainAPI(api_key)
+    client = TheBrainAPI(api_key, api_version=get_settings().thebrain_api_version)
     session = UserSession(
         api_key=api_key,
         brain_id=brain_id,

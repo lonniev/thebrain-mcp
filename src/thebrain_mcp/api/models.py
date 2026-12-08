@@ -1,9 +1,20 @@
 """Pydantic models for TheBrain API requests and responses."""
 
-from datetime import datetime
-from typing import Any
+from datetime import datetime, timezone
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def _naive_utc(value: datetime) -> datetime:
+    """API v2 times end in Z; v1's are zoneless UTC. Both are kept as v1's were."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+# A UTC time from TheBrain, zoneless whichever API version sent it.
+UtcTime = Annotated[datetime, AfterValidator(_naive_utc)]
 
 
 class Brain(BaseModel):
@@ -27,8 +38,8 @@ class Thought(BaseModel):
     foreground_color: str | None = Field(None, alias="foregroundColor")
     background_color: str | None = Field(None, alias="backgroundColor")
     ac_type: int = Field(alias="acType")
-    creation_date_time: datetime | None = Field(None, alias="creationDateTime")
-    modification_date_time: datetime | None = Field(None, alias="modificationDateTime")
+    creation_date_time: UtcTime | None = Field(None, alias="creationDateTime")
+    modification_date_time: UtcTime | None = Field(None, alias="modificationDateTime")
 
 
 class Link(BaseModel):
@@ -40,14 +51,15 @@ class Link(BaseModel):
     thought_id_b: str = Field(alias="thoughtIdB")
     name: str | None = None
     color: str | None = None
-    thickness: int | None = None
+    # v1 reads in hundredths of a pixel (-1: default); v2 in pixels (null: default).
+    thickness: int | float | None = None
     relation: int
     direction: int | None = None
     meaning: int | None = None
     kind: int | None = None
     type_id: str | None = Field(None, alias="typeId")
-    creation_date_time: datetime | None = Field(None, alias="creationDateTime")
-    modification_date_time: datetime | None = Field(None, alias="modificationDateTime")
+    creation_date_time: UtcTime | None = Field(None, alias="creationDateTime")
+    modification_date_time: UtcTime | None = Field(None, alias="modificationDateTime")
 
 
 class Attachment(BaseModel):
@@ -63,9 +75,9 @@ class Attachment(BaseModel):
     data_length: int | None = Field(None, alias="dataLength")
     position: int | None = None
     is_notes: bool | None = Field(None, alias="isNotes")
-    creation_date_time: datetime | None = Field(None, alias="creationDateTime")
-    modification_date_time: datetime | None = Field(None, alias="modificationDateTime")
-    file_modification_date_time: datetime | None = Field(None, alias="fileModificationDateTime")
+    creation_date_time: UtcTime | None = Field(None, alias="creationDateTime")
+    modification_date_time: UtcTime | None = Field(None, alias="modificationDateTime")
+    file_modification_date_time: UtcTime | None = Field(None, alias="fileModificationDateTime")
 
 
 class Note(BaseModel):
@@ -76,7 +88,7 @@ class Note(BaseModel):
     markdown: str | None = None
     html: str | None = None
     text: str | None = None
-    modification_date_time: datetime | None = Field(None, alias="modificationDateTime")
+    modification_date_time: UtcTime | None = Field(None, alias="modificationDateTime")
 
 
 class SearchResult(BaseModel):
@@ -115,7 +127,7 @@ class BrainStats(BaseModel):
 
     brain_name: str = Field(alias="brainName")
     brain_id: str = Field(alias="brainId")
-    date_generated: datetime | None = Field(None, alias="dateGenerated")
+    date_generated: UtcTime | None = Field(None, alias="dateGenerated")
     thoughts: int | None = None
     forgotten_thoughts: int | None = Field(None, alias="forgottenThoughts")
     links: int | None = None
@@ -143,8 +155,8 @@ class Modification(BaseModel):
     old_value: str | None = Field(None, alias="oldValue")
     new_value: str | None = Field(None, alias="newValue")
     user_id: str | None = Field(None, alias="userId")
-    creation_date_time: datetime | None = Field(None, alias="creationDateTime")
-    modification_date_time: datetime | None = Field(None, alias="modificationDateTime")
+    creation_date_time: UtcTime | None = Field(None, alias="creationDateTime")
+    modification_date_time: UtcTime | None = Field(None, alias="modificationDateTime")
     extra_a_id: str | None = Field(None, alias="extraAId")
     extra_b_id: str | None = Field(None, alias="extraBId")
 

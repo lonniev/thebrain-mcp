@@ -164,7 +164,7 @@ async def add_url_attachment_tool(
             api, brain_id, thought_id, _answered_id(answer), lambda att: att.location == url
         )
 
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "status": status,
             "message": f"URL '{url}' attached to thought {thought_id}",
@@ -175,6 +175,10 @@ async def add_url_attachment_tool(
                 "thoughtId": thought_id,
             },
         }
+        if isinstance(answer, dict) and answer.get("alreadyAttached"):
+            # API v2 answers 409 for a URL the thought already has; nothing new was attached.
+            result["alreadyAttached"] = True
+        return result
     except TheBrainAPIError as e:
         return {"success": False, "error": str(e)}
 

@@ -18,11 +18,14 @@ class TheBrainAPIError(Exception):
 class TheBrainHTTPError(TheBrainAPIError):
     """TheBrain answered with an HTTP error status."""
 
-    def __init__(self, message: str, *, status: int, method: str, endpoint: str) -> None:
+    def __init__(
+        self, message: str, *, status: int, method: str, endpoint: str, body: str = ""
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.method = method
         self.endpoint = endpoint
+        self.body = body
 
 
 class TheBrainNotFoundError(TheBrainHTTPError):

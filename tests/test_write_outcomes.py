@@ -55,6 +55,7 @@ class TestPolling:
         """v1 answers 200 to a retype it silently drops (#187): that is a failure, not pending."""
         tid = fake_brain.seed_thought("Visible")
         fake_brain.refuse_retype.add(tid)
+        fake_brain.refuse_type_link.add(tid)
         type_id = fake_brain.seed_thought("Person", kind=2)
 
         result = await update_thought_tool(brain_api, BRAIN_ID, tid, name="Seen", type_id=type_id)
@@ -243,6 +244,7 @@ class TestBrainQuerySet:
         tid = fake_brain.seed_thought("Ada")
         fake_brain.seed_thought("Person", kind=2)
         fake_brain.refuse_retype.add(tid)
+        fake_brain.refuse_type_link.add(tid)
 
         result = await execute(
             brain_api, BRAIN_ID, parse('MATCH (p {name: "Ada"}) SET p:Person RETURN p')
@@ -254,7 +256,8 @@ class TestBrainQuerySet:
         assert entry["updates"] == {}
         assert result.errors == [
             f"Type change for thought {tid} did not persist: TheBrain accepted the "
-            f"request to set type {fake_brain.named('Person')[0]['id']!r} but did not apply it."
+            f"request to set type {fake_brain.named('Person')[0]['id']!r} but did not apply it, "
+            "nor did a type link set it."
         ]
         assert result.results["p"][0].type_id is None
         assert fake_brain.thoughts[tid]["typeId"] is None

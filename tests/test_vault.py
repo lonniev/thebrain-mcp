@@ -31,6 +31,14 @@ class TestSessionStore:
         retrieved = get_session("user1")
         assert retrieved is session
 
+    def test_sessions_speak_api_v2(self, monkeypatch) -> None:
+        monkeypatch.delenv("THEBRAIN_API_VERSION", raising=False)
+        assert set_session("user1", "key", "brain").api_client.api_version == "v2"
+
+    def test_api_version_falls_back_to_v1_by_setting(self, monkeypatch) -> None:
+        monkeypatch.setenv("THEBRAIN_API_VERSION", "v1")
+        assert set_session("user1", "key", "brain").api_client.api_version == "v1"
+
     def test_get_missing(self) -> None:
         assert get_session("nonexistent") is None
 
