@@ -9,6 +9,7 @@ import logging
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, confirm_gone, poll
 from thebrain_mcp.tools.stats import change_confirmed, since_marker
 from thebrain_mcp.utils.constants import ModificationType
 
@@ -133,7 +134,7 @@ async def reparent_thought(
 async def retype_persisted(
     api: TheBrainAPI, brain_id: str, thought_id: str, expected_type_id: str
 ) -> bool:
-    """Read the thought back and confirm its type actually changed.
+    """Read the thought back by id until its type is ``expected_type_id``.
 
     TheBrain's PATCH endpoint accepts a ``typeId`` change and returns success
     even when it silently declines to persist it (issue #187). Callers must
@@ -146,13 +147,41 @@ async def retype_persisted(
         expected_type_id: The type ID that should now be set
 
     Returns:
-        True if the thought's type is now ``expected_type_id``, else False.
+        True once the thought's type reads back as ``expected_type_id``;
+        False if it still differs when the polling budget runs out.
 
     Raises:
-        TheBrainAPIError: if the read-back request itself fails.
+        TheBrainAPIError: if no read-back succeeded at all.
     """
-    thought = await api.get_thought(brain_id, thought_id)
-    return thought.type_id == expected_type_id
+    thought, persisted = await poll(
+        api,
+        lambda: api.get_thought(brain_id, thought_id),
+        lambda t: t.type_id == expected_type_id,
+    )
+    if thought is None:
+        raise TheBrainAPIError(
+            f"Could not read thought {thought_id} back to check its type change."
+        )
+    return persisted
+
+
+async def reparent_confirmed(api: TheBrainAPI, brain_id: str, reparent: dict[str, Any]) -> bool:
+    """Whether reads by id show the new parent link and none of the old ones."""
+    new_link_id = reparent["created_link_id"]
+    if new_link_id is None:
+        return False
+    _, linked = await poll(
+        api,
+        lambda: api.get_link(brain_id, new_link_id),
+        lambda link: link.thought_id_a == reparent["new_parent_id"] and link.relation == 1,
+    )
+    if not linked:
+        return False
+    for old_link_id in reparent["deleted_links"]:
+        gone = await confirm_gone(api, lambda lid=old_link_id: api.get_link(brain_id, lid))
+        if gone != CONFIRMED:
+            return False
+    return True
 
 
 async def morpher_tool(
@@ -194,6 +223,7 @@ async def morpher_tool(
         return {"success": False, "error": str(e)}
 
     result: dict[str, Any] = {"success": True, "thought_id": thought_id}
+    confirmed = True
 
     # --- Reparent ---
     if new_parent_id:
@@ -201,6 +231,7 @@ async def morpher_tool(
             result["reparent"] = await reparent_thought(
                 api, brain_id, thought_id, new_parent_id, graph
             )
+            confirmed = await reparent_confirmed(api, brain_id, result["reparent"])
         except TheBrainAPIError as e:
             return {"success": False, "error": str(e)}
 
@@ -225,6 +256,9 @@ async def morpher_tool(
                 f"{old_type_id!r} after a request to set {new_type_id!r}. TheBrain "
                 "accepted the request but did not apply the type change."
             )
+
+    if result["success"]:
+        result["status"] = CONFIRMED if confirmed else ACCEPTED_PENDING
 
     # Optional: prove the link/type surgery against the authoritative change-log
     # (the cached graph would hide these ops for hours-to-days).

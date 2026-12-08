@@ -6,10 +6,12 @@ TheBrain's POST /thoughts HTML-entity-encodes characters such as ``&`` in
 create path so names round-trip verbatim, matching update behavior.
 """
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.fakes.fake_brain import BRAIN_ID as FAKE_BRAIN_ID
+from tests.fakes.fake_brain import FakeBrain
 from thebrain_mcp.api.client import TheBrainAPI, _field_needs_entity_repair
 from thebrain_mcp.tools.thoughts import create_thought_tool
 
@@ -107,20 +109,14 @@ class TestCreateThoughtRepairsHtmlEntities:
 
 class TestCreateThoughtToolRoundTrip:
     @pytest.mark.asyncio
-    async def test_tool_returns_verbatim_name_and_triggers_client_create(self) -> None:
+    async def test_tool_returns_verbatim_name_and_triggers_client_create(
+        self, brain_api, fake_brain: FakeBrain
+    ) -> None:
         """Tool surface must expose the caller-supplied name, not an escaped form."""
-        api = MagicMock()
-        api.create_thought = AsyncMock(
-            return_value={"id": THOUGHT_ID, "name": "Growth & Adoption"}
-        )
-
         name = "Growth & Adoption Strategy"
-        result = await create_thought_tool(api, BRAIN, name=name)
+        result = await create_thought_tool(brain_api, FAKE_BRAIN_ID, name=name)
 
         assert result["success"] is True
+        assert result["status"] == "confirmed"
         assert result["thought"]["name"] == name
-        assert "&" in result["thought"]["name"]
-        assert "&amp;" not in result["thought"]["name"]
-        api.create_thought.assert_awaited_once()
-        sent = api.create_thought.await_args.args[1]
-        assert sent["name"] == name
+        assert fake_brain.thoughts[result["thought"]["id"]]["name"] == name

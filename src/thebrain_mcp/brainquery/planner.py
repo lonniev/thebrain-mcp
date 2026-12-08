@@ -32,6 +32,7 @@ from thebrain_mcp.brainquery.ir import (
     WhereXor,
     collect_variables,
 )
+from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, has_fields, poll
 
 logger = logging.getLogger(__name__)
 
@@ -1013,6 +1014,30 @@ async def _execute_set(
             if updates:
                 await api.update_thought(brain_id, thought.id, updates)
 
+                # TheBrain answers 200 to a PATCH it only partly applies (v1
+                # ignores unpatchable paths and can silently refuse a retype,
+                # issue #187), so read the thought back by id.
+                read_back, confirmed = await poll(
+                    api,
+                    lambda: api.get_thought(brain_id, thought.id),
+                    lambda t: has_fields(t, updates),
+                )
+                entry: dict[str, Any] = {
+                    "type": "update",
+                    "thoughtId": thought.id,
+                    "status": CONFIRMED if confirmed else ACCEPTED_PENDING,
+                }
+                if "typeId" in updates:
+                    persisted = read_back is not None and read_back.type_id == updates["typeId"]
+                    entry["typeChangePersisted"] = persisted
+                    if not persisted:
+                        result.errors.append(
+                            f"Type change for thought {thought.id} did not persist: TheBrain "
+                            f"accepted the request to set type {updates['typeId']!r} but "
+                            "did not apply it."
+                        )
+                        updates = {k: v for k, v in updates.items() if k != "typeId"}
+
                 # Update in-memory thought to reflect changes
                 if "name" in updates and updates["name"] is not None:
                     thought.name = updates["name"]
@@ -1025,12 +1050,7 @@ async def _execute_set(
                 if "typeId" in updates:
                     thought.type_id = updates["typeId"]
 
-                result.created.append({
-                    "type": "update",
-                    "thoughtId": thought.id,
-                    "name": thought.name,
-                    "updates": updates,
-                })
+                result.created.append({**entry, "name": thought.name, "updates": updates})
 
 
 async def _execute_merge(

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.fakes.mock_thoughts import reads_back_updates
 from thebrain_mcp.api.client import TheBrainAPIError
 from thebrain_mcp.api.models import SearchResult, Thought, ThoughtGraph
 from thebrain_mcp.brainquery import execute, parse
@@ -65,7 +66,7 @@ def _mock_api():
     api.get_thought_by_name = AsyncMock(return_value=None)
     api.search_thoughts = AsyncMock(return_value=[])
     api.get_types = AsyncMock(return_value=[])
-    api.get_thought = AsyncMock(return_value=None)
+    reads_back_updates(api)
     api.get_thought_graph = AsyncMock(return_value=_graph(_thought("root", "Root")))
     api.create_thought = AsyncMock(return_value={"id": "new-id"})
     api.create_link = AsyncMock(return_value={"id": "new-link-id"})

@@ -4,11 +4,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.api.client import (
+    TheBrainAPI,
+    TheBrainAPIError,
+    TheBrainHTTPError,
+    TheBrainNotFoundError,
+    TheBrainUpstreamError,
+)
 from thebrain_mcp.api.models import Link
 
 BRAIN = "00000000-0000-0000-0000-000000000001"
 LINK = "00000000-0000-0000-0000-000000000002"
+
+
+def _http(cls: type[TheBrainHTTPError], status: int, method: str = "DELETE") -> TheBrainHTTPError:
+    return cls(f"HTTP {status}", status=status, method=method, endpoint=f"/links/{BRAIN}/{LINK}")
 
 
 def _make_api() -> TheBrainAPI:
@@ -39,10 +49,10 @@ class TestDeleteLinkVerifiedGhostLink:
         """400 on delete + link not found = ghost link, tolerated."""
         api = _make_api()
         api.delete_link = AsyncMock(
-            side_effect=TheBrainAPIError("HTTP 400: Bad Request")
+            side_effect=_http(TheBrainHTTPError, 400)
         )
         api.get_link = AsyncMock(
-            side_effect=TheBrainAPIError("HTTP 404: Not Found")
+            side_effect=_http(TheBrainNotFoundError, 404, "GET")
         )
 
         result = await api.delete_link_verified(BRAIN, LINK)
@@ -58,7 +68,7 @@ class TestDeleteLinkVerifiedAPIRefusal:
         """400 on delete + link still exists = API refuses, clear error."""
         api = _make_api()
         api.delete_link = AsyncMock(
-            side_effect=TheBrainAPIError("HTTP 400: Bad Request")
+            side_effect=_http(TheBrainHTTPError, 400)
         )
         link = Link.model_validate({
             "id": LINK, "brainId": BRAIN,
@@ -80,7 +90,7 @@ class TestDeleteLinkVerifiedNon400Propagates:
         """Non-400 errors pass through without verification."""
         api = _make_api()
         api.delete_link = AsyncMock(
-            side_effect=TheBrainAPIError("HTTP 500: Internal Server Error")
+            side_effect=_http(TheBrainUpstreamError, 500)
         )
         api.get_link = AsyncMock()
 
@@ -95,8 +105,33 @@ class TestDeleteLinkVerifiedNon400Propagates:
         """403 errors pass through without verification."""
         api = _make_api()
         api.delete_link = AsyncMock(
-            side_effect=TheBrainAPIError("HTTP 403: Forbidden")
+            side_effect=_http(TheBrainHTTPError, 403)
         )
 
         with pytest.raises(TheBrainAPIError, match="403"):
             await api.delete_link_verified(BRAIN, LINK)
+
+
+class TestDeleteLinkVerifiedReadBackFault:
+    @pytest.mark.asyncio
+    async def test_400_then_read_back_fault_is_not_a_ghost(self):
+        """A read-back that fails proves nothing, so the delete is not reported done."""
+        api = _make_api()
+        api.delete_link = AsyncMock(side_effect=_http(TheBrainHTTPError, 400))
+        api.get_link = AsyncMock(side_effect=_http(TheBrainUpstreamError, 503, "GET"))
+
+        with pytest.raises(TheBrainAPIError, match="reading it back .* failed"):
+            await api.delete_link_verified(BRAIN, LINK)
+
+    @pytest.mark.asyncio
+    async def test_400_in_a_message_is_not_a_400_status(self):
+        """Only the HTTP status decides; "400" in an error's text does not."""
+        api = _make_api()
+        api.delete_link = AsyncMock(
+            side_effect=TheBrainAPIError("Request timed out after 400 ms")
+        )
+        api.get_link = AsyncMock()
+
+        with pytest.raises(TheBrainAPIError, match="timed out"):
+            await api.delete_link_verified(BRAIN, LINK)
+        api.get_link.assert_not_called()

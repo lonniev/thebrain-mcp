@@ -52,10 +52,9 @@ class TestBrainQueryWrites:
         assert second["created"][0]["type"] == "merge_create"
         assert len(fake_brain.named("Idempotent?")) == 2
 
-    async def test_quirk_set_type_reports_success_when_refused(
-        self, brain_api, fake_brain: FakeBrain
-    ):
-        """D5: BQL SET retypes without the read-back update_thought does."""
+    async def test_set_type_refusal_is_reported(self, brain_api, fake_brain: FakeBrain):
+        """D5 fixed: BQL SET reads a retype back, as update_thought does. The query
+        still succeeds overall; the refusal is in the entry and in errors."""
         fake_brain.seed_thought("Person", kind=2)
         tid = fake_brain.seed_thought("Untyped")
         fake_brain.refuse_retype.add(tid)
@@ -64,6 +63,9 @@ class TestBrainQueryWrites:
 
         assert result["success"] is True
         assert result["created"][0]["type"] == "update"
+        assert result["created"][0]["typeChangePersisted"] is False
+        assert len(result["errors"]) == 1
+        assert result["results"]["p"][0]["typeId"] is None
         assert fake_brain.thoughts[tid]["typeId"] is None
 
     async def test_delete_previews_then_deletes(self, brain_api, fake_brain: FakeBrain):
