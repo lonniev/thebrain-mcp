@@ -97,6 +97,35 @@ create. All create callers (the `create_thought` tool and BrainQuery CREATE/MERG
 go through this client method, so the repair is shared. Clean names incur no
 extra request.
 
+## 5. Re-measuring the lags (scratch brains only)
+
+TheBrain's API docs (fetched 2026-12-08) now say the graph lags writes by about 0.5 s and the
+search/name index by up to 15 s. That is much shorter than the hours-to-days graph lag
+measured here on 2026-07-18 (§1). Until the lags are re-measured, the warnings above stand. The
+tools are built to hold either way: writes are verified by id, find-or-create looks in the
+change log, and the session overlay covers this server's own writes.
+
+`scripts/probe_consistency.py` measures it. It creates, renames, links and deletes thoughts,
+then polls from a second client (one with no session overlay) until each read path shows
+each change:
+
+- by id
+- graph
+- nameExact
+- names-only search
+- change log
+
+It also records what deleting a missing thought answers, then deletes everything it made.
+Because it writes, **it refuses to run unless the brain's name is exactly `--scratch-brain-name`
+and the brain has no more than `--max-thoughts` thoughts.** Never point it at a brain the
+desktop app syncs, since desktop sync has resurrected API deletes.
+
+    THEBRAIN_API_KEY=... uv run python scripts/probe_consistency.py \
+        --brain-id <uuid> --scratch-brain-name "<exact name>" --rounds 3 --markdown
+
+Paste the table into this section, with the date, and rewrite §1/§2 and the tool
+descriptions from it.
+
 ## Reliable-change tactic (for agents mutating the graph)
 
 Prefer **create-new + link-in-place + retire-old**, expressing the desired parent/type as

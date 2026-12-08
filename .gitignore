@@ -36,9 +36,11 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# Scripts (local) — except the changelog fold, which the convention ships
-scripts/
+# Scripts (local) — except the changelog fold, which the convention ships,
+# and the consistency probe, which its tests and docs use
+scripts/*
 !scripts/changelog.py
+!scripts/probe_consistency.py
 
 # Temporary files
 tmp/
