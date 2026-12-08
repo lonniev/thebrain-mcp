@@ -1,0 +1,245 @@
+"""Pin today's behaviour of the thought write and search tools against the fake TheBrain.
+
+These are characterization tests: they record what the tools do NOW, quirks
+included, so the consistency work that follows can't change an answer by
+accident. A test named ``test_quirk_*`` pins behaviour we expect to change on
+purpose later — when it does, that PR updates the test and says so.
+"""
+
+import httpx
+
+from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
+from thebrain_mcp.api.client import TheBrainAPI
+from thebrain_mcp.tools.thoughts import (
+    create_thought_tool,
+    delete_thought_tool,
+    get_thought_by_name_tool,
+    get_thought_graph_tool,
+    search_thoughts_tool,
+    update_thought_tool,
+)
+
+EMPTY_500 = (
+    "TheBrain API returned HTTP 500 with an empty body for GET /search/{b}. This is an "
+    "upstream fault in TheBrain's hosted API (api.bra.in), not in this MCP server — "
+    "UUID-addressed reads and all writes are unaffected. The search and name-resolution "
+    "endpoints (/search, ?nameExact) are proxied to TheBrain and have no local index to "
+    "rebuild. Retry later; if it persists, TheBrain's service is degraded."
+).replace("{b}", BRAIN_ID)
+
+
+class TestCreateThought:
+    async def test_creates_child_and_echoes_inputs(self, brain_api, fake_brain: FakeBrain):
+        result = await create_thought_tool(
+            brain_api, BRAIN_ID, "Alpha", label="first", source_thought_id=HOME_ID
+        )
+
+        assert result["success"] is True
+        new_id = result["thought"]["id"]
+        assert result["thought"] == {
+            "id": new_id, "name": "Alpha", "brainId": BRAIN_ID, "kind": 1,
+            "kindName": "Normal", "label": "first", "foregroundColor": None,
+            "backgroundColor": None, "typeId": None, "acType": 0, "acTypeName": "Public",
+        }
+        assert fake_brain.thoughts[new_id]["name"] == "Alpha"
+        assert any(ln["thoughtIdA"] == HOME_ID and ln["thoughtIdB"] == new_id
+                   and ln["relation"] == 1 for ln in fake_brain.links.values())
+
+    async def test_colors_are_a_second_patch(self, brain_api, fake_brain: FakeBrain):
+        result = await create_thought_tool(
+            brain_api, BRAIN_ID, "Painted", foreground_color="#ff0000"
+        )
+
+        assert result["success"] is True
+        assert len(fake_brain.calls("PATCH", r"^/thoughts/")) == 1
+        assert fake_brain.thoughts[result["thought"]["id"]]["foregroundColor"] == "#ff0000"
+
+    async def test_entity_escaped_name_is_repaired_by_patch(self, brain_api, fake_brain: FakeBrain):
+        result = await create_thought_tool(brain_api, BRAIN_ID, "Growth & Adoption")
+
+        assert fake_brain.thoughts[result["thought"]["id"]]["name"] == "Growth & Adoption"
+
+    async def test_quirk_failed_follow_up_patch_loses_the_created_id(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        """D1: the POST landed, the colour PATCH failed, and the tool reports a plain
+        failure with no id — so a caller that retries creates a duplicate."""
+        fake_brain.inject("PATCH", r"^/thoughts/", status=503, body="busy")
+
+        result = await create_thought_tool(
+            brain_api, BRAIN_ID, "Orphaned by error", background_color="#00ff00"
+        )
+
+        assert result == {"success": False, "error": "HTTP 503: busy"}
+        assert len(fake_brain.named("Orphaned by error")) == 1
+
+    async def test_quirk_timeout_after_commit_reports_failure(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        """The write landed but the answer was lost: the caller cannot tell."""
+        fake_brain.inject("POST", r"^/thoughts/", raises=httpx.ReadTimeout, commit=True)
+
+        result = await create_thought_tool(brain_api, BRAIN_ID, "Landed anyway")
+
+        assert result == {"success": False, "error": "Request failed: simulated transport fault"}
+        assert len(fake_brain.named("Landed anyway")) == 1
+        assert len(fake_brain.calls("POST", r"^/thoughts/")) == 1
+
+
+class TestUpdateThought:
+    async def test_patches_only_given_fields(self, brain_api, fake_brain: FakeBrain):
+        tid = fake_brain.seed_thought("Old", label="keep")
+
+        result = await update_thought_tool(brain_api, BRAIN_ID, tid, name="New")
+
+        assert result == {
+            "success": True, "message": f"Thought {tid} updated successfully",
+            "updates": {"name": "New"},
+        }
+        assert fake_brain.thoughts[tid]["name"] == "New"
+        assert fake_brain.thoughts[tid]["label"] == "keep"
+
+    async def test_silently_refused_retype_is_reported(self, brain_api, fake_brain: FakeBrain):
+        type_id = fake_brain.seed_thought("Person", kind=2)
+        tid = fake_brain.seed_thought("Ada")
+        fake_brain.refuse_retype.add(tid)
+
+        result = await update_thought_tool(brain_api, BRAIN_ID, tid, type_id=type_id)
+
+        assert result["success"] is False
+        assert result["typeChangePersisted"] is False
+
+    async def test_quirk_scalar_updates_are_not_read_back(self, brain_api, fake_brain: FakeBrain):
+        """D5: success is the PATCH's 200; nothing confirms the name changed."""
+        tid = fake_brain.seed_thought("Stable")
+
+        await update_thought_tool(brain_api, BRAIN_ID, tid, name="Renamed")
+
+        assert fake_brain.calls("GET", rf"^/thoughts/{BRAIN_ID}/{tid}$") == []
+
+    async def test_confirm_finds_the_retype_in_the_change_log(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        type_id = fake_brain.seed_thought("Person", kind=2)
+        tid = fake_brain.seed_thought("Grace")
+
+        result = await update_thought_tool(brain_api, BRAIN_ID, tid, type_id=type_id, confirm=True)
+
+        assert result["success"] is True
+        assert result["confirmation"]["retype"]["confirmed"] is True
+
+
+class TestDeleteThought:
+    async def test_deletes(self, brain_api, fake_brain: FakeBrain):
+        tid = fake_brain.seed_thought("Doomed")
+
+        result = await delete_thought_tool(brain_api, BRAIN_ID, tid, confirm=True)
+
+        assert result["success"] is True
+        assert result["message"] == f"Thought {tid} deleted successfully"
+        assert result["confirmation"]["confirmed"] is True
+        assert tid not in fake_brain.thoughts
+
+    async def test_quirk_deleting_a_gone_thought_is_a_failure(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        """D2: a delete retried after a lost answer reports failure though the
+        thought is gone."""
+        gone = "22222222-2222-4222-8222-222222222222"
+
+        result = await delete_thought_tool(brain_api, BRAIN_ID, gone)
+
+        assert result == {
+            "success": False,
+            "error": f"HTTP 404: (empty body) for DELETE /thoughts/{BRAIN_ID}/{gone}",
+        }
+
+
+class TestSearch:
+    async def test_finds_settled_thought(self, brain_api, fake_brain: FakeBrain):
+        tid = fake_brain.seed_thought("Claude Thoughts")
+
+        result = await search_thoughts_tool(brain_api, BRAIN_ID, "claude", 10, True)
+
+        assert result == {"success": True, "count": 1, "results": [{
+            "thoughtId": tid, "name": "Claude Thoughts", "matchType": "Thought",
+            "attachmentId": "00000000-0000-0000-0000-000000000000", "linkId": None,
+        }]}
+
+    async def test_new_thought_is_invisible_until_the_index_catches_up(self, fake_brain: FakeBrain):
+        fake_brain.index_lag = 15
+        async with TheBrainAPI("k", transport=fake_brain.transport) as api:
+            await create_thought_tool(api, BRAIN_ID, "Fresh")
+
+            before = await search_thoughts_tool(api, BRAIN_ID, "Fresh")
+            fake_brain.advance(16)
+            after = await search_thoughts_tool(api, BRAIN_ID, "Fresh")
+
+        assert before["count"] == 0
+        assert after["count"] == 1
+
+    async def test_quirk_empty_body_500_is_not_retried(self, brain_api, fake_brain: FakeBrain):
+        """D2: one upstream blip is one tool failure."""
+        fake_brain.inject("GET", r"^/search/", status=500)
+
+        result = await search_thoughts_tool(brain_api, BRAIN_ID, "anything")
+
+        assert result == {"success": False, "error": EMPTY_500}
+        assert len(fake_brain.calls("GET", r"^/search/")) == 1
+
+    async def test_quirk_429_is_not_retried_and_retry_after_is_ignored(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        fake_brain.inject("GET", r"^/search/", status=429, headers={"Retry-After": "1"})
+
+        result = await search_thoughts_tool(brain_api, BRAIN_ID, "anything")
+
+        assert result == {
+            "success": False,
+            "error": f"HTTP 429: (empty body) for GET /search/{BRAIN_ID}",
+        }
+        assert len(fake_brain.calls("GET", r"^/search/")) == 1
+
+
+class TestGetThoughtByName:
+    async def test_finds_exact_name(self, brain_api, fake_brain: FakeBrain):
+        tid = fake_brain.seed_thought("Social Thoughts")
+
+        result = await get_thought_by_name_tool(brain_api, BRAIN_ID, "Social Thoughts")
+
+        assert result["success"] is True
+        assert result["thought"]["id"] == tid
+
+    async def test_miss_during_index_lag(self, fake_brain: FakeBrain):
+        fake_brain.index_lag = 15
+        async with TheBrainAPI("k", transport=fake_brain.transport) as api:
+            await create_thought_tool(api, BRAIN_ID, "Just made")
+            result = await get_thought_by_name_tool(api, BRAIN_ID, "Just made")
+
+        assert result == {"success": False, "error": "No thought found with exact name: Just made"}
+
+    async def test_quirk_only_the_first_of_duplicate_names_is_visible(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        """nameExact answers the first match, so get_thoughts_by_name (and the
+        wikilink 'ambiguous' branch built on it) never sees a second one."""
+        fake_brain.seed_thought("Twin")
+        fake_brain.seed_thought("Twin")
+
+        matches = await brain_api.get_thoughts_by_name(BRAIN_ID, "Twin")
+
+        assert len(matches) == 1
+
+
+class TestGraph:
+    async def test_graph_lags_a_delete(self, fake_brain: FakeBrain):
+        fake_brain.graph_lag = 0.5
+        child = fake_brain.seed_thought("Short-lived", parent_id=HOME_ID)
+        async with TheBrainAPI("k", transport=fake_brain.transport) as api:
+            await delete_thought_tool(api, BRAIN_ID, child)
+            stale = await get_thought_graph_tool(api, BRAIN_ID, HOME_ID)
+            fake_brain.advance(1)
+            fresh = await get_thought_graph_tool(api, BRAIN_ID, HOME_ID)
+
+        assert [t["id"] for t in stale["graph"]["children"]] == [child]
+        assert fresh["graph"]["children"] == []
