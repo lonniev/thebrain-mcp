@@ -37,10 +37,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError, TheBrainNotFoundError
+from thebrain_mcp.api.errors import TheBrainRateLimitedError
 from thebrain_mcp.tools.stats import since_marker
 from thebrain_mcp.utils.constants import ModificationType
 
 Check = Callable[[], Awaitable[bool]]
+
+# Every thought the probe makes starts with this, so strays are easy to find and sweep.
+NAME_PREFIX = "zz-lag-probe-"
 
 
 class ProbeRefusedError(Exception):
@@ -53,7 +57,7 @@ class Clock:
 
     now: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-    interval: float = 0.25
+    interval: float = 0.5
     timeout: float = 30.0
 
 
@@ -96,6 +100,10 @@ class Results:
             for path, s in paths.items():
                 cells = [_fmt(s[k]) for k in ("min", "median", "max")]
                 rows.append(f"| {write} | {path} | {s['n']} | {s['missed']} | " + " | ".join(cells) + " |")
+        rows.append("")
+        rows.append(f"Deleting a missing thought answered: {json.dumps(self.delete_missing)}")
+        if self.cleanup_failures:
+            rows.append(f"CLEANUP FAILED, delete by hand: {json.dumps(self.cleanup_failures)}")
         return "\n".join(rows)
 
 
@@ -185,15 +193,15 @@ async def probe(
     made: list[str] = []
     try:
         root = (await writer.create_thought(
-            brain_id, {"name": f"consistency-probe {tag}", "kind": 1, "acType": 0}
+            brain_id, {"name": f"{NAME_PREFIX}{tag}", "kind": 1, "acType": 0}
         ))["id"]
         made.append(root)
         for n in range(rounds):
-            await _round(writer, reader, brain_id, root, f"probe {tag} {n}", made, results, clock)
-        results.delete_missing = await _delete_missing(writer, brain_id)
+            await _round(writer, reader, brain_id, root, f"{NAME_PREFIX}{tag}-{n}", made, results, clock)
+        results.delete_missing = await _delete_missing(writer, brain_id, clock)
     finally:
         for thought_id in reversed(made):
-            await _clean_up(writer, brain_id, thought_id, results)
+            await _clean_up(writer, brain_id, thought_id, results, clock)
     return results
 
 
@@ -275,21 +283,43 @@ async def _link_between(reader: TheBrainAPI, brain_id: str, a: str, b: str) -> b
     return await reader.get_link_between(brain_id, a, b) is not None
 
 
-async def _delete_missing(writer: TheBrainAPI, brain_id: str) -> dict[str, Any]:
-    """What TheBrain answers, raw and unretried, to deleting a thought that isn't there."""
-    response = await writer.client.request(
-        "DELETE", writer.path(f"/thoughts/{brain_id}/{uuid.uuid4()}")
-    )
+RATE_LIMIT_PAUSES = 5
+RATE_LIMIT_PAUSE_SECONDS = 5.0
+
+
+async def _delete_missing(
+    writer: TheBrainAPI, brain_id: str, clock: Clock
+) -> dict[str, Any]:
+    """What TheBrain answers, raw and unretried, to deleting a thought that isn't there.
+
+    A 429 says nothing about it, so the probe waits and asks again."""
+    for _ in range(RATE_LIMIT_PAUSES):
+        response = await writer.client.request(
+            "DELETE", writer.path(f"/thoughts/{brain_id}/{uuid.uuid4()}")
+        )
+        if response.status_code != 429:
+            break
+        await clock.sleep(RATE_LIMIT_PAUSE_SECONDS)
     return {"status": response.status_code, "body": response.text[:300]}
 
 
-async def _clean_up(writer: TheBrainAPI, brain_id: str, thought_id: str, results: Results) -> None:
-    try:
-        await writer.delete_thought(brain_id, thought_id)
-    except TheBrainNotFoundError:
+async def _clean_up(
+    writer: TheBrainAPI, brain_id: str, thought_id: str, results: Results, clock: Clock
+) -> None:
+    """Delete a thought the probe made, outwaiting rate limits so nothing is left behind."""
+    for attempt in range(RATE_LIMIT_PAUSES):
+        try:
+            await writer.delete_thought(brain_id, thought_id)
+        except TheBrainNotFoundError:
+            return
+        except TheBrainRateLimitedError:
+            if attempt < RATE_LIMIT_PAUSES - 1:
+                await clock.sleep(RATE_LIMIT_PAUSE_SECONDS)
+                continue
+            results.cleanup_failures.append(f"{thought_id}: rate limited")
+        except TheBrainAPIError as e:
+            results.cleanup_failures.append(f"{thought_id}: {e}")
         return
-    except TheBrainAPIError as e:
-        results.cleanup_failures.append(f"{thought_id}: {e}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -300,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--max-thoughts", type=int, default=200)
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--interval", type=float, default=0.5,
+                        help="seconds between polls (raise it if TheBrain answers 429)")
     parser.add_argument("--api-version", choices=("v1", "v2"), default="v2")
     parser.add_argument("--markdown", action="store_true", help="print a table for the docs")
     args = parser.parse_args(argv)
@@ -315,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
             return await probe(
                 writer, reader, args.brain_id, args.scratch_brain_name,
                 rounds=args.rounds, max_thoughts=args.max_thoughts,
-                clock=Clock(timeout=args.timeout),
+                clock=Clock(timeout=args.timeout, interval=args.interval),
             )
 
     try:

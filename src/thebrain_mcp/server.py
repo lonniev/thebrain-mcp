@@ -70,9 +70,9 @@ mcp = FastMCP(
         "This server provides both a high-level query language (BrainQuery/BQL via brain_query) "
         "and low-level tools for direct API access. Use them together:\n\n"
         "1. brain_query (BQL) — primary tool for pattern-based CRUD.\n"
-        "2. get_thought_by_name — fast exact-name lookup (⚠️ index-backed, misses are not proof of absence)\n"
-        "3. search_thoughts — full-text keyword search (⚠️ index-backed, incomplete on large brains)\n"
-        "4. get_thought_graph / get_thought_graph_paginated — traverse connections (⚠️ cached, stale for recent writes)\n"
+        "2. get_thought_by_name — fast exact-name lookup (⚠️ index-backed: new or renamed names take up to ~10 s to appear; misses are not proof of absence)\n"
+        "3. search_thoughts — full-text keyword search (⚠️ index-backed: up to ~10 s behind writes, possibly incomplete on large brains)\n"
+        "4. get_thought_graph / get_thought_graph_paginated — traverse connections (trails writes by under a second)\n"
         "5. create_or_update_note, append_to_note, list_attachments — note/attachment ops\n"
         "6. create_thought, create_link, etc. — direct CRUD\n\n"
         "## Endpoint Authority (read-after-write)\n\n"
@@ -83,13 +83,13 @@ mcp = FastMCP(
         "get_modifications is the authoritative, uncached change-log — the best proof a write "
         "landed (it confirms deletes and type/link changes the graph hides), and the way to find "
         "recent/peer activity. The heavy mutating tools accept confirm=True to check it for you.\n"
-        "- **Cached / lagging:** get_thought_graph(_paginated) is fronted by an Azure response "
-        "cache that reflects creates but lags updates/deletes by hours-to-days (it can even "
-        "return deleted thoughts). get_thought_by_name and search_thoughts are backed by an "
-        "incomplete search index. Treat all three as fast lookups of established structure and "
-        "older IDs — NEVER as confirmation of a recent change, and never infer a thought is "
-        "absent from an empty name/search result. Confirm by ID with get_thought or via "
-        "get_modifications instead.\n"
+        "- **Lagging:** measured on 2026-12-08, get_thought_graph(_paginated) trails writes by "
+        "under a second (0.3-0.5 s), while get_thought_by_name and search_thoughts read an index "
+        "that shows a new or renamed name only after a few seconds (median 3-7 s, worst seen "
+        "8 s, documented ceiling 15 s). The index may also be incomplete on large brains. "
+        "Treat all three as lookups of established structure and older IDs — not as "
+        "confirmation of a recent change, and never infer a thought is absent from an empty "
+        "name/search result. Confirm by ID with get_thought or via get_modifications instead.\n"
         "- **Your own recent writes:** thoughts this session created, renamed or deleted in the "
         "last 60 s are merged into get_thought_by_name, search_thoughts and BQL name matching "
         "(search marks them `source: \"session_overlay\"` and adds `indexLagSeconds` while the "
@@ -500,8 +500,10 @@ async def get_thought_by_name(
 ) -> dict[str, Any]:
     """Exact name lookup — returns the first thought matching the name exactly. Requires npub for credit billing.
 
-    ⚠️ NOT AUTHORITATIVE. Backed by the vendor's name index, which is known to be
-    incomplete on large brains (upstream: TheBrainTech/thebrain-api-quickstart-python#1):
+    ⚠️ NOT AUTHORITATIVE. Backed by the vendor's name index. It shows a new or renamed
+    name only after a few seconds (median 3-7 s, worst seen 8 s, documented ceiling 15 s;
+    this session's own recent writes are merged in), and is known to be incomplete on large
+    brains (upstream: TheBrainTech/thebrain-api-quickstart-python#1):
     a hit is real, but a MISS is NOT proof the thought is absent. Never conclude a
     thought does not exist from a null result here — verify by ID with get_thought, or
     by graph traversal from a known neighbour, before creating a duplicate.
@@ -543,7 +545,7 @@ async def update_thought(
         type_id: New type ID
         new_parent_id: New parent thought ID (replaces all current parents)
         confirm: If True, verify type/parent changes against the authoritative
-            change-log (SET_TYPE / MOVED_LINK) instead of the cached graph, and
+            change-log (SET_TYPE / MOVED_LINK) instead of the graph, and
             attach a ``confirmation`` block. Costs one extra billed read.
     """
     api = await _ensure_session(npub)
@@ -581,8 +583,10 @@ async def search_thoughts(
 ) -> dict[str, Any]:
     """Full-text search across thought names and content. Requires npub for credit billing.
 
-    ⚠️ NOT AUTHORITATIVE. Backed by the vendor's search index, which is incomplete on
-    large brains (upstream: TheBrainTech/thebrain-api-quickstart-python#1) — it returns
+    ⚠️ NOT AUTHORITATIVE. Backed by the vendor's search index, which shows a new or renamed
+    name only after a few seconds (median 3-7 s, worst seen 8 s, documented ceiling 15 s) and
+    is incomplete on large brains (upstream:
+    TheBrainTech/thebrain-api-quickstart-python#1) — there it returns
     empty for the majority of thoughts that provably exist. A hit is real; an empty
     result is NOT proof of absence. Use for discovery of older/established thoughts, not
     as an existence check — verify by ID with get_thought before acting on "not found".
@@ -606,14 +610,12 @@ async def get_thought_graph(
 ) -> dict[str, Any]:
     """Get a thought's full connection graph. Requires npub for credit billing.
 
-    ⚠️ NOT AUTHORITATIVE FOR RECENT CHANGES. Served through the vendor's cached graph
-    layer (Azure App Service response cache), which lags writes by hours-to-days and
-    reflects creates but NOT updates or deletes — it can return renamed/retyped thoughts
-    with their old values and even serve thoughts that were already deleted (upstream:
-    TheBrainTech/thebrain-api-quickstart-python#2). Use this for fast traversal of
-    established structure and for finding older thought IDs. Do NOT use it to verify a
-    recent write — confirm mutations by ID with get_thought, which reads the authoritative
-    command store.
+    Served from a projection that trails writes by under a second (measured 0.3-0.5 s on
+    2026-12-08; in July it was seen serving renamed or deleted thoughts for far longer, which
+    has not recurred, though large and desktop-synced brains were not re-measured; upstream:
+    TheBrainTech/thebrain-api-quickstart-python#2). Use this for traversal of established
+    structure and for finding older thought IDs. Do NOT use it to verify a recent write —
+    confirm mutations by ID with get_thought, which reads the authoritative command store.
 
     Args:
         thought_id: The ID of the thought
@@ -635,10 +637,10 @@ async def get_thought_graph_paginated(
 ) -> dict[str, Any]:
     """Cursor-based paginated traversal of a thought's connections. Requires npub for credit billing.
 
-    ⚠️ NOT AUTHORITATIVE FOR RECENT CHANGES. Same cached graph layer as get_thought_graph
-    (upstream: TheBrainTech/thebrain-api-quickstart-python#2) — lags writes by hours-to-days
-    and does not reflect updates or deletes. Use for traversal/ID discovery, never as
-    read-after-write verification; confirm mutations by ID with get_thought.
+    Same graph projection as get_thought_graph (upstream:
+    TheBrainTech/thebrain-api-quickstart-python#2), which trails writes by under a second.
+    Use for traversal/ID discovery, not as read-after-write verification; confirm mutations
+    by ID with get_thought.
 
     Args:
         thought_id: The ID of the thought
@@ -940,15 +942,15 @@ async def get_modifications(
 ) -> dict[str, Any]:
     """The brain's authoritative, uncached change-log. Requires npub for credit billing.
 
-    Unlike get_thought_graph and search (Azure-cached, stale for recent writes),
-    this feed reflects every operation promptly — CREATED (101), DELETED (102),
+    Unlike get_thought_graph and search (projections that trail writes by under a second
+    and a few seconds), this feed reflects every operation within about 1-2.5 s — CREATED (101), DELETED (102),
     CHANGED_NAME (103), SET_TYPE (203), MOVED_LINK (402), etc. — with old→new
     values and timestamps. Use it for two things:
 
     1. **Confirm a write landed** — after a mutation, query with start_time set to
        just before it and check for the matching entry. This is the authoritative
-       read-after-write check (stronger than the cached graph, and it confirms
-       deletes and type/link changes the graph hides). The heavy mutating tools
+       read-after-write check (stronger than the graph, and it confirms
+       deletes and type/link changes with their old and new values). The heavy mutating tools
        also expose a ``confirm=True`` flag that does this for you.
     2. **Discover recent / peer activity** — "what changed since T" so an agent can
        pick up where others left off.
@@ -1033,7 +1035,7 @@ async def morph_thought(
         new_parent_id: ID of the new parent thought (replaces all current parents)
         new_type_id: ID of the new type to assign
         confirm: If True, verify the reparent/retype against the authoritative
-            change-log (MOVED_LINK / SET_TYPE) instead of the cached graph, and
+            change-log (MOVED_LINK / SET_TYPE) instead of the graph, and
             attach a ``confirmation`` block. Costs one extra billed read.
     """
     api = await _ensure_session(npub)

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
+from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from thebrain_mcp.api.client import TheBrainAPI
 from thebrain_mcp.api.retry import RetryPolicy
 
@@ -107,4 +107,51 @@ def test_markdown_table():
     assert results.markdown().splitlines()[2:] == [
         "| create | graph | 1 | 0 | 0.50 | 0.50 | 0.50 |",
         "| create | search | 1 | 1 | — | — | — |",
+        "",
+        "Deleting a missing thought answered: {}",
     ]
+
+
+async def test_every_thought_it_creates_carries_the_prefix():
+    fake = FakeBrain()
+
+    await _run(fake, rounds=2)
+
+    created = [m["newValue"] for m in fake.modifications
+               if m["modType"] == 101 and m["sourceType"] == 2]
+    assert len(created) == 1 + 2 * 2  # the root, then two thoughts per round
+    assert all(name.startswith(probe_consistency.NAME_PREFIX) for name in created)
+
+
+async def test_cleanup_outwaits_a_rate_limit():
+    fake = FakeBrain()
+    fake.inject("POST", r"^/links/", status=400, body="no", times=10)  # fail the round
+    fake.inject("DELETE", r"^/thoughts/", status=429, times=EVERY_ATTEMPT + 1)
+
+    with pytest.raises(Exception, match="HTTP 400"):
+        await _run(fake, rounds=1)
+
+    assert list(fake.thoughts) == [HOME_ID]
+    assert probe_consistency.RATE_LIMIT_PAUSE_SECONDS in fake.slept
+
+
+async def test_a_delete_that_stays_rate_limited_is_reported_by_hand():
+    fake = FakeBrain()
+    fake.inject("DELETE", r"^/thoughts/", status=429, times=1000)
+    results = probe_consistency.Results()
+    async with _client(fake) as writer:
+        stray = await writer.create_thought(BRAIN_ID, {"name": "stray", "kind": 1})
+        await probe_consistency._clean_up(writer, BRAIN_ID, stray["id"], results, _clock(fake))
+
+    assert results.cleanup_failures == [f"{stray['id']}: rate limited"]
+    assert "CLEANUP FAILED" in results.markdown()
+
+
+async def test_a_rate_limited_missing_delete_is_asked_again():
+    fake = FakeBrain()
+    fake.inject("DELETE", r"^/thoughts/", status=429, body="Too many requests", times=2)
+    async with _client(fake) as writer:
+        answer = await probe_consistency._delete_missing(writer, BRAIN_ID, _clock(fake))
+
+    assert answer["status"] == 404
+    assert len(fake.calls("DELETE", r"^/thoughts/")) == 3

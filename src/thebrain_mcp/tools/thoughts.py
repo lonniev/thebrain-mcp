@@ -332,7 +332,7 @@ async def update_thought_tool(
             result["status"] = CONFIRMED if confirmed else ACCEPTED_PENDING
 
         # Optional: prove the type/parent changes against the authoritative
-        # change-log (the cached graph would hide them).
+        # change-log (the graph trails them, and the log records old and new values).
         if confirm and since is not None:
             confirmation: dict[str, Any] = {}
             if type_id is not None:
