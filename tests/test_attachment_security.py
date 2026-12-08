@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.fakes.fake_brain import BRAIN_ID, FakeBrain
 from thebrain_mcp.tools.attachments import (
     PathTraversalError,
     _validate_path_within,
@@ -93,27 +94,45 @@ class TestAddFileAttachmentPathValidation:
         api.add_file_attachment.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_valid_path_proceeds(self, tmp_path: Path) -> None:
+    async def test_valid_path_proceeds(
+        self, tmp_path: Path, brain_api, fake_brain: FakeBrain
+    ) -> None:
         """add_file_attachment_tool allows valid paths within safe dir."""
-        api = MagicMock()
-        api.add_file_attachment = AsyncMock()
+        tid = fake_brain.seed_thought("Filed")
         safe_dir = str(tmp_path)
         test_file = tmp_path / "valid.txt"
         test_file.write_text("hello")
 
         result = await add_file_attachment_tool(
-            api, "brain-1", "thought-1", "valid.txt",
+            brain_api, BRAIN_ID, tid, str(test_file),
             safe_directory=safe_dir,
         )
 
         assert result["success"] is True
-        api.add_file_attachment.assert_called_once()
+        assert [a["name"] for a in fake_brain.attachments.values()] == ["valid.txt"]
 
     @pytest.mark.asyncio
-    async def test_no_safe_directory_skips_validation(self) -> None:
+    async def test_quirk_relative_path_is_checked_but_not_resolved(
+        self, tmp_path: Path, brain_api, fake_brain: FakeBrain
+    ) -> None:
+        """The safe-directory check resolves a relative path against safe_directory,
+        but the upload opens it relative to the server's working directory."""
+        tid = fake_brain.seed_thought("Filed")
+        (tmp_path / "valid.txt").write_text("hello")
+
+        result = await add_file_attachment_tool(
+            brain_api, BRAIN_ID, tid, "valid.txt", safe_directory=str(tmp_path),
+        )
+
+        assert result == {"success": False, "error": "File not found: valid.txt"}
+        assert fake_brain.attachments == {}
+
+    @pytest.mark.asyncio
+    async def test_no_safe_directory_skips_validation(
+        self, brain_api, fake_brain: FakeBrain
+    ) -> None:
         """Without safe_directory, path validation is skipped."""
-        api = MagicMock()
-        api.add_file_attachment = AsyncMock()
+        tid = fake_brain.seed_thought("Filed")
 
         # Create a temp file that exists
         with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as f:
@@ -121,9 +140,7 @@ class TestAddFileAttachmentPathValidation:
             temp_path = f.name
 
         try:
-            result = await add_file_attachment_tool(
-                api, "brain-1", "thought-1", temp_path,
-            )
+            result = await add_file_attachment_tool(brain_api, BRAIN_ID, tid, temp_path)
             assert result["success"] is True
         finally:
             os.unlink(temp_path)

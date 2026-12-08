@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.fakes.mock_thoughts import reads_back_updates
 from thebrain_mcp.api.client import TheBrainAPIError
 from thebrain_mcp.api.models import Link, Thought, ThoughtGraph
 from thebrain_mcp.tools.thoughts import update_thought_tool
@@ -54,7 +55,7 @@ def _mock_api(graph: ThoughtGraph | None = None) -> AsyncMock:
         api.get_thought_graph = AsyncMock(return_value=graph)
     api.delete_link_verified = AsyncMock(return_value={"success": True})
     api.create_link = AsyncMock(return_value={"id": "new-link-id"})
-    api.update_thought = AsyncMock(return_value={})
+    reads_back_updates(api)
     return api
 
 
@@ -69,6 +70,7 @@ class TestScalarOnly:
         )
 
         assert result["success"] is True
+        assert result["status"] == "confirmed"
         assert result["updates"] == {"name": "Renamed", "label": "A label"}
         assert "reparent" not in result
         api.update_thought.assert_called_once_with(

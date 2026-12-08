@@ -4,7 +4,15 @@ from datetime import datetime, timezone
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
-from thebrain_mcp.tools.morpher import reparent_thought, retype_persisted
+from thebrain_mcp.tools.morpher import reparent_confirmed, reparent_thought
+from thebrain_mcp.tools.outcome import (
+    ACCEPTED_PENDING,
+    CONFIRMED,
+    confirm_gone,
+    confirm_write,
+    has_fields,
+    poll,
+)
 from thebrain_mcp.tools.stats import change_confirmed, since_marker
 from thebrain_mcp.utils.constants import ModificationType
 from thebrain_mcp.utils.formatters import (
@@ -80,9 +88,19 @@ async def create_thought_tool(
                 updates["backgroundColor"] = background_color
 
             await api.update_thought(brain_id, thought_id, updates)
+            thought_data.update(updates)
+        thought_data.pop("sourceThoughtId", None)
+        thought_data.pop("relation", None)
+
+        status = await confirm_write(
+            api,
+            lambda: api.get_thought(brain_id, thought_id),
+            lambda t: has_fields(t, thought_data),
+        )
 
         return {
             "success": True,
+            "status": status,
             "thought": {
                 "id": thought_id,
                 "name": name,
@@ -257,18 +275,29 @@ async def update_thought_tool(
             "updates": updates,
         }
 
-        # A type change reports success even when TheBrain silently drops it
-        # (issue #187), so verify it landed via read-back rather than trusting
-        # the PATCH response.
-        if type_id is not None:
-            persisted = await retype_persisted(api, brain_id, thought_id, type_id)
-            result["typeChangePersisted"] = persisted
-            if not persisted:
-                result["success"] = False
-                result["message"] = (
-                    f"Thought {thought_id} type change did not persist: TheBrain "
-                    f"accepted the request to set type {type_id!r} but did not apply it."
-                )
+        # TheBrain answers 200 to a PATCH it only partly applies: v1 ignores
+        # paths it cannot patch, and a type change can be silently refused
+        # (issue #187). Read the thought back by id until every field shows.
+        confirmed = True
+        if updates:
+            thought, confirmed = await poll(
+                api,
+                lambda: api.get_thought(brain_id, thought_id),
+                lambda t: has_fields(t, updates),
+            )
+            if type_id is not None:
+                if thought is None:
+                    raise TheBrainAPIError(
+                        f"Could not read thought {thought_id} back to check its type change."
+                    )
+                persisted = thought.type_id == type_id
+                result["typeChangePersisted"] = persisted
+                if not persisted:
+                    result["success"] = False
+                    result["message"] = (
+                        f"Thought {thought_id} type change did not persist: TheBrain "
+                        f"accepted the request to set type {type_id!r} but did not apply it."
+                    )
 
         # Reparent (optional) — reuse the morpher's link-surgery
         if new_parent_id is not None:
@@ -276,6 +305,10 @@ async def update_thought_tool(
             result["reparent"] = await reparent_thought(
                 api, brain_id, thought_id, new_parent_id, graph, type_id=type_id
             )
+            confirmed = confirmed and await reparent_confirmed(api, brain_id, result["reparent"])
+
+        if result["success"]:
+            result["status"] = CONFIRMED if confirmed else ACCEPTED_PENDING
 
         # Optional: prove the type/parent changes against the authoritative
         # change-log (the cached graph would hide them).
@@ -320,6 +353,7 @@ async def delete_thought_tool(
         await api.delete_thought(brain_id, thought_id)
         result: dict[str, Any] = {
             "success": True,
+            "status": await confirm_gone(api, lambda: api.get_thought(brain_id, thought_id)),
             "message": f"Thought {thought_id} deleted successfully",
         }
         if confirm and since is not None:

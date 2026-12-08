@@ -524,22 +524,28 @@ class TheBrainAPI:
     async def delete_link_verified(self, brain_id: str, link_id: str) -> dict[str, Any]:
         """Delete a link with verification on failure.
 
-        If DELETE returns 400, checks whether the link still exists:
-        - Link gone → ghost (stale cache), returns success
-        - Link still exists → API won't delete it, raises TheBrainAPIError
+        TheBrain answers 400 both for a link that is already gone and for one
+        it refuses to delete (desktop-synced links). On a 400 the link is read
+        back by id:
+        - 404 → ghost (stale cache), returns success
+        - the link is there → the API won't delete it, raises TheBrainAPIError
+        - the read-back itself fails → raises TheBrainAPIError: the delete is
+          unconfirmed, so it must not be reported as done
         """
         try:
             return await self.delete_link(brain_id, link_id)
-        except TheBrainAPIError as e:
-            if "400" not in str(e):
+        except TheBrainHTTPError as e:
+            if e.status != 400:
                 raise
-            # 400 — check if ghost link or genuine API refusal
             try:
                 await self.get_link(brain_id, link_id)
-            except TheBrainAPIError:
-                # Link doesn't exist → ghost link, tolerate
+            except TheBrainNotFoundError:
                 return {"success": True, "ghost": True}
-            # Link still exists → API refuses to delete it
+            except TheBrainAPIError as read_error:
+                raise TheBrainAPIError(
+                    f"TheBrain refused to delete link {link_id} (HTTP 400), and reading "
+                    f"it back to check whether it is already gone failed: {read_error}"
+                ) from e
             raise TheBrainAPIError(
                 f"TheBrain API refused to delete link {link_id}. "
                 f"Links synced from the desktop app cannot be deleted via the API. "

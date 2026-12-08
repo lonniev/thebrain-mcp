@@ -3,6 +3,7 @@
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.tools.outcome import CONFIRMED, confirm_gone, confirm_write, has_fields
 from thebrain_mcp.utils.formatters import (
     get_direction_info,
     get_link_kind_name,
@@ -70,9 +71,15 @@ async def create_link_tool(
                 updates["typeId"] = type_id
 
             await api.update_link(brain_id, link_id, updates)
+            link_data.update(updates)
+
+        status = await confirm_write(
+            api, lambda: api.get_link(brain_id, link_id), lambda ln: has_fields(ln, link_data)
+        )
 
         return {
             "success": True,
+            "status": status,
             "link": {
                 "id": link_id,
                 "brainId": brain_id,
@@ -135,6 +142,9 @@ async def update_link_tool(
 
         result: dict[str, Any] = {
             "success": True,
+            "status": await confirm_write(
+                api, lambda: api.get_link(brain_id, link_id), lambda ln: has_fields(ln, updates)
+            ),
             "message": f"Link {link_id} updated successfully",
             "updates": {**updates},
         }
@@ -211,6 +221,9 @@ async def delete_link_tool(api: TheBrainAPI, brain_id: str, link_id: str) -> dic
         msg = f"Link {link_id} deleted successfully"
         if result.get("ghost"):
             msg += " (was a stale cached reference)"
-        return {"success": True, "message": msg}
+            status = CONFIRMED  # the read-back already answered 404
+        else:
+            status = await confirm_gone(api, lambda: api.get_link(brain_id, link_id))
+        return {"success": True, "status": status, "message": msg}
     except TheBrainAPIError as e:
         return {"success": False, "error": str(e)}

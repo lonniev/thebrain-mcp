@@ -3,6 +3,7 @@
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.tools.outcome import confirm_write
 from thebrain_mcp.tools.wikilinks import resolve_wikilinks
 
 
@@ -78,6 +79,11 @@ async def create_or_update_note_tool(
 
         result: dict[str, Any] = {
             "success": True,
+            "status": await confirm_write(
+                api,
+                lambda: api.get_note(brain_id, thought_id),
+                lambda note: (note.markdown or "").strip() == resolved.strip(),
+            ),
             "message": f"Note for thought {thought_id} updated successfully",
             "thoughtId": thought_id,
         }
@@ -111,6 +117,11 @@ async def append_to_note_tool(
 
         result: dict[str, Any] = {
             "success": True,
+            "status": await confirm_write(
+                api,
+                lambda: api.get_note(brain_id, thought_id),
+                lambda note: (note.markdown or "").rstrip().endswith(resolved.strip()),
+            ),
             "message": f"Content appended to note for thought {thought_id}",
             "thoughtId": thought_id,
         }

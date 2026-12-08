@@ -106,7 +106,8 @@ class TestUpdateThought:
         result = await update_thought_tool(brain_api, BRAIN_ID, tid, name="New")
 
         assert result == {
-            "success": True, "message": f"Thought {tid} updated successfully",
+            "success": True, "status": "confirmed",
+            "message": f"Thought {tid} updated successfully",
             "updates": {"name": "New"},
         }
         assert fake_brain.thoughts[tid]["name"] == "New"
@@ -122,13 +123,14 @@ class TestUpdateThought:
         assert result["success"] is False
         assert result["typeChangePersisted"] is False
 
-    async def test_quirk_scalar_updates_are_not_read_back(self, brain_api, fake_brain: FakeBrain):
-        """D5: success is the PATCH's 200; nothing confirms the name changed."""
+    async def test_scalar_updates_are_read_back(self, brain_api, fake_brain: FakeBrain):
+        """D5 fixed: the thought is read back by id to confirm the name changed."""
         tid = fake_brain.seed_thought("Stable")
 
-        await update_thought_tool(brain_api, BRAIN_ID, tid, name="Renamed")
+        result = await update_thought_tool(brain_api, BRAIN_ID, tid, name="Renamed")
 
-        assert fake_brain.calls("GET", rf"^/thoughts/{BRAIN_ID}/{tid}$") == []
+        assert result["status"] == "confirmed"
+        assert len(fake_brain.calls("GET", rf"^/thoughts/{BRAIN_ID}/{tid}$")) == 1
 
     async def test_confirm_finds_the_retype_in_the_change_log(
         self, brain_api, fake_brain: FakeBrain

@@ -1,9 +1,12 @@
 """Attachment operation tools for TheBrain MCP server."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.api.models import Attachment
+from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, confirm_gone, poll
 from thebrain_mcp.utils.formatters import get_attachment_type_name, get_source_type_name
 
 
@@ -35,6 +38,49 @@ def _validate_path_within(file_path: str, safe_directory: str) -> Path:
             f"Path '{file_path}' resolves outside the safe directory '{safe_directory}'."
         )
     return resolved
+
+
+def _created_at(attachment: Attachment) -> float:
+    when = attachment.creation_date_time
+    return when.timestamp() if when else float("-inf")
+
+
+def _answered_id(answer: Any) -> str | None:
+    """The attachment id in TheBrain's answer to an attach, when it gives one."""
+    return answer.get("id") if isinstance(answer, dict) else None
+
+
+async def _confirm_attached(
+    api: TheBrainAPI,
+    brain_id: str,
+    thought_id: str,
+    attachment_id: str | None,
+    is_it: Callable[[Attachment], bool],
+) -> tuple[str, str | None]:
+    """Find a new attachment in the thought's attachment list, read by id.
+
+    TheBrain documents no body for an attach answer, so the id comes from the
+    answer when it has one, and otherwise from the newest attachment ``is_it``
+    recognises.
+
+    Returns:
+        The write status and the attachment id (None if it was never found).
+    """
+
+    def find(attachments: list[Attachment]) -> Attachment | None:
+        if attachment_id is not None:
+            return next((a for a in attachments if a.id == attachment_id), None)
+        matches = [a for a in attachments if is_it(a)]
+        return max(matches, key=_created_at, default=None)
+
+    attachments, found = await poll(
+        api,
+        lambda: api.list_attachments(brain_id, thought_id),
+        lambda listed: find(listed) is not None,
+    )
+    if found:
+        return CONFIRMED, find(attachments).id
+    return ACCEPTED_PENDING, attachment_id
 
 
 async def add_file_attachment_tool(
@@ -69,12 +115,18 @@ async def add_file_attachment_tool(
         actual_file_name = file_name or path.name
         file_size = path.stat().st_size
 
-        await api.add_file_attachment(brain_id, thought_id, file_path, file_name)
+        answer = await api.add_file_attachment(brain_id, thought_id, file_path, file_name)
+        status, attachment_id = await _confirm_attached(
+            api, brain_id, thought_id, _answered_id(answer),
+            lambda att: att.name == actual_file_name,
+        )
 
         return {
             "success": True,
+            "status": status,
             "message": f"File '{actual_file_name}' attached to thought {thought_id}",
             "attachment": {
+                "id": attachment_id,
                 "fileName": actual_file_name,
                 "filePath": file_path,
                 "size": file_size,
@@ -107,12 +159,17 @@ async def add_url_attachment_tool(
         Dictionary with success status and attachment details
     """
     try:
-        await api.add_url_attachment(brain_id, thought_id, url, name)
+        answer = await api.add_url_attachment(brain_id, thought_id, url, name)
+        status, attachment_id = await _confirm_attached(
+            api, brain_id, thought_id, _answered_id(answer), lambda att: att.location == url
+        )
 
         return {
             "success": True,
+            "status": status,
             "message": f"URL '{url}' attached to thought {thought_id}",
             "attachment": {
+                "id": attachment_id,
                 "url": url,
                 "name": name or "Auto-generated from page title",
                 "thoughtId": thought_id,
@@ -240,6 +297,9 @@ async def delete_attachment_tool(
         await api.delete_attachment(brain_id, attachment_id)
         return {
             "success": True,
+            "status": await confirm_gone(
+                api, lambda: api.get_attachment(brain_id, attachment_id)
+            ),
             "message": f"Attachment {attachment_id} deleted successfully",
         }
     except TheBrainAPIError as e:

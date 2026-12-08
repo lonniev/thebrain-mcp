@@ -87,6 +87,8 @@ class FakeBrain:
         self.modifications: list[dict[str, Any]] = []
         self.undeletable_links: set[str] = set()
         self.refuse_retype: set[str] = set()
+        # TheBrain documents no body for an attach answer; clear this to answer without the id.
+        self.attach_answers_with_id = True
         self.requests: list[httpx.Request] = []
         self.slept: list[float] = []
         self._faults: list[_Fault] = []
@@ -256,6 +258,7 @@ class FakeBrain:
         ("POST", r"^/notes/(?P<b>[^/]+)/(?P<t>[^/]+)/append$", "_append_note"),
         ("POST", r"^/attachments/(?P<b>[^/]+)/(?P<t>[^/]+)/url$", "_attach_url"),
         ("POST", r"^/attachments/(?P<b>[^/]+)/(?P<t>[^/]+)/file$", "_attach_file"),
+        ("GET", r"^/attachments/(?P<b>[^/]+)/(?P<a>[^/]+)/metadata$", "_get_attachment"),
         ("DELETE", r"^/attachments/(?P<b>[^/]+)/(?P<a>[^/]+)$", "_delete_attachment"),
     ]
 
@@ -490,8 +493,9 @@ class FakeBrain:
         self.attachments[aid] = {
             "id": aid, "brainId": BRAIN_ID, "sourceId": t, "sourceType": THOUGHT,
             "name": name, "type": kind, "location": location,
+            "creationDateTime": self._stamp(),
         }
-        return self._json({"id": aid})
+        return self._json({"id": aid} if self.attach_answers_with_id else {})
 
     def _attach_url(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         q = self._query(request)
@@ -501,6 +505,10 @@ class FakeBrain:
     def _attach_file(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         name = re.search(rb'filename="([^"]+)"', request.content)
         return self._new_attachment(t, name.group(1).decode() if name else "file", "", kind=1)
+
+    def _get_attachment(self, request: httpx.Request, b: str, a: str) -> httpx.Response:
+        found = self.attachments.get(a)
+        return self._json(found) if found else self._missing()
 
     def _delete_attachment(self, request: httpx.Request, b: str, a: str) -> httpx.Response:
         if self.attachments.pop(a, None) is None:

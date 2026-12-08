@@ -59,7 +59,8 @@ class TestUpdateLink:
         result = await update_link_tool(brain_api, BRAIN_ID, lid, name="mentors", thickness=4)
 
         assert result == {
-            "success": True, "message": f"Link {lid} updated successfully",
+            "success": True, "status": "confirmed",
+            "message": f"Link {lid} updated successfully",
             "updates": {"name": "mentors", "thickness": 4},
         }
         assert fake_brain.links[lid]["name"] == "mentors"
@@ -72,7 +73,10 @@ class TestDeleteLink:
 
         result = await delete_link_tool(brain_api, BRAIN_ID, lid)
 
-        assert result == {"success": True, "message": f"Link {lid} deleted successfully"}
+        assert result == {
+            "success": True, "status": "confirmed",
+            "message": f"Link {lid} deleted successfully",
+        }
         assert lid not in fake_brain.links
 
     async def test_gone_link_is_a_ghost_success(self, brain_api, fake_brain: FakeBrain):
@@ -81,7 +85,7 @@ class TestDeleteLink:
         result = await delete_link_tool(brain_api, BRAIN_ID, gone)
 
         assert result == {
-            "success": True,
+            "success": True, "status": "confirmed",
             "message": f"Link {gone} deleted successfully (was a stale cached reference)",
         }
 
@@ -96,11 +100,9 @@ class TestDeleteLink:
         assert "desktop" in result["error"]
         assert lid in fake_brain.links
 
-    async def test_quirk_read_back_fault_is_misread_as_ghost(
-        self, brain_api, fake_brain: FakeBrain
-    ):
-        """D7: DELETE refused (400), then the verifying GET hits a 500 — and the
-        tool reports a successful delete of a link that still exists."""
+    async def test_read_back_fault_is_not_a_ghost(self, brain_api, fake_brain: FakeBrain):
+        """D7 fixed: DELETE refused (400), then the verifying GET hits a 500 —
+        the delete is unproven, so it is reported as failed."""
         a, b = fake_brain.seed_thought("A"), fake_brain.seed_thought("B")
         lid = fake_brain.seed_link(a, b, relation=1)
         fake_brain.undeletable_links.add(lid)
@@ -108,8 +110,8 @@ class TestDeleteLink:
 
         result = await delete_link_tool(brain_api, BRAIN_ID, lid)
 
-        assert result["success"] is True
-        assert "stale cached reference" in result["message"]
+        assert result["success"] is False
+        assert "reading it back" in result["error"]
         assert lid in fake_brain.links
 
 
@@ -121,11 +123,13 @@ class TestNotes:
         appended = await append_to_note_tool(brain_api, BRAIN_ID, tid, "Second.")
 
         assert created == {
-            "success": True, "message": f"Note for thought {tid} updated successfully",
+            "success": True, "status": "confirmed",
+            "message": f"Note for thought {tid} updated successfully",
             "thoughtId": tid,
         }
         assert appended == {
-            "success": True, "message": f"Content appended to note for thought {tid}",
+            "success": True, "status": "confirmed",
+            "message": f"Content appended to note for thought {tid}",
             "thoughtId": tid,
         }
         assert fake_brain.notes[tid] == "First.Second."  # v1: no separator
@@ -146,17 +150,19 @@ class TestNotes:
 
 
 class TestAttachments:
-    async def test_quirk_url_attach_drops_the_attachment_id(
+    async def test_url_attach_returns_the_attachment_id(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """D11: the API answers the new attachment's id; the tool doesn't return it."""
+        """D11 fixed: the new attachment's id is returned."""
         tid = fake_brain.seed_thought("Linked")
 
         result = await add_url_attachment_tool(brain_api, BRAIN_ID, tid, "https://x.test", "X")
 
+        (aid,) = fake_brain.attachments
         assert result == {
-            "success": True, "message": f"URL 'https://x.test' attached to thought {tid}",
-            "attachment": {"url": "https://x.test", "name": "X", "thoughtId": tid},
+            "success": True, "status": "confirmed",
+            "message": f"URL 'https://x.test' attached to thought {tid}",
+            "attachment": {"id": aid, "url": "https://x.test", "name": "X", "thoughtId": tid},
         }
 
     async def test_quirk_same_url_twice_attaches_twice(self, brain_api, fake_brain: FakeBrain):
@@ -177,9 +183,13 @@ class TestAttachments:
         deleted = await delete_attachment_tool(brain_api, BRAIN_ID, aid)
 
         assert added["attachment"] == {
-            "fileName": "doc.txt", "filePath": str(doc), "size": 5, "thoughtId": tid,
+            "id": aid, "fileName": "doc.txt", "filePath": str(doc), "size": 5, "thoughtId": tid,
         }
-        assert deleted == {"success": True, "message": f"Attachment {aid} deleted successfully"}
+        assert added["status"] == "confirmed"
+        assert deleted == {
+            "success": True, "status": "confirmed",
+            "message": f"Attachment {aid} deleted successfully",
+        }
         assert fake_brain.attachments == {}
 
 
