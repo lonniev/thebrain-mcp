@@ -4,7 +4,7 @@
   "title": "Personal Brain",
   "description": "Personal Brain — AI access to your TheBrain knowledge graph, a Tollbooth DPYC™ Operator",
   "websiteUrl": "https://cafe.tollbooth-dpyc.com/products/personal-brain-mcp",
-  "version": "1.18.4",
+  "version": "1.19.0",
   "repository": {
     "url": "https://github.com/lonniev/thebrain-mcp",
     "source": "github"
