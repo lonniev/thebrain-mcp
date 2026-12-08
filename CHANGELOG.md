@@ -5,6 +5,94 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Changes not yet released live in `changelog.d/`, one file per change — see the README there for why, and `scripts/changelog.py` for what folds them in at release time.
 
+## [1.19.0] — 2026-12-08
+
+### Added
+
+- An in-memory fake of TheBrain's cloud API (`tests/fakes/fake_brain.py`) that
+  the real client talks to through an httpx `MockTransport`. It models the
+  graph and search-index propagation lag on a manual clock, the vendor quirks
+  this server already works around, and injected 5xx, 429 and timeout faults,
+  including a timeout on a write that landed. `TheBrainAPI` gains an optional
+  `transport` argument for this; production keeps httpx's default transport.
+- Characterization tests pin today's behaviour of every write and search tool
+  against the fake, quirks included, ahead of the consistency work. No tool
+  behaviour changes.
+
+- Calls to TheBrain's API are retried when sending them again is safe, so a
+  single empty-body 5xx, 429 or dropped connection no longer fails the tool.
+  Reads, JSON Patch updates, deletes and link creation (TheBrain upserts by
+  thought pair) are retried on 500/502/503/504, 429 and transport faults, up
+  to 3 sends with capped, fully-jittered backoff. A 429's `Retry-After` is
+  honoured up to 10 s; a longer one fails at once.
+- Thought creates, note updates and appends, and URL attachments are resent
+  only when TheBrain cannot have acted on them (a 429, or a fault before the
+  request left the server), so a write that may have landed is never
+  duplicated. File uploads are never resent.
+- A retried DELETE that answers 404 after an earlier send may have landed now
+  succeeds, returning `already_absent: true`.
+
+- `TheBrainAPIError` now has typed subclasses: `TheBrainHTTPError` (with
+  `status`, `method` and `endpoint`), `TheBrainNotFoundError` (404),
+  `TheBrainRateLimitedError` (429, with the parsed `Retry-After`),
+  `TheBrainUpstreamError` (5xx), and `TheBrainTransportError`, whose
+  `maybe_sent` says whether the request could have reached TheBrain. Every
+  error keeps the message callers saw before.
+
+### Changed
+
+- Directory listings now name this service as part of Tollbooth DPYC™, link its page, and are claimed on Glama; a release whose listing drifts stops before the registry.
+
+- A 1200×630 social-preview image, `assets/og-image.png`: a library desk with an
+  index-card graph on a corkboard and the headline "A memory that outlives the
+  session." The README's Trademarks section now says TheBrain and PersonalBrain
+  are trademarks of TheBrain Technologies LP and that this is an independent
+  connector that uses no TheBrain logo.
+
+- The Trademarks section now thanks TheBrain Technologies LP and states that
+  Personal Brain MCP is an independent integration built on TheBrain's API,
+  not affiliated with or endorsed by them. TheBrain® is named as their
+  registered trademark, with a link to https://www.thebrain.com; PersonalBrain
+  is named as one of their trademarks. No TheBrain logo is used.
+
+- The `TheBrainAPIError` family moved to `thebrain_mcp.api.errors` so the
+  retry policy can use it; `thebrain_mcp.api.client` still exports every name.
+
+- tollbooth-dpyc 0.131.1 → 0.133.0. The standard tools now register from
+  `tollbooth.tools.<area>` modules instead of inline in `runtime.py`, so
+  those tools log under `tollbooth.tools.<area>`. Tool names, schemas and
+  descriptions are unchanged; `open_channel` results gain `courier_url`.
+
+- tollbooth-dpyc 0.133.0 → 0.133.1. A second courier request (npub proof, peer grant,
+  signature) while the first can still be answered now returns the open
+  request's nonce instead of replacing it, and sends no second DM; a process
+  that remembers an older channel checks the vault before refusing a nonce.
+
+- tollbooth-dpyc 0.133.2 → 0.135.0. 0.134.0 adds a standard tool,
+  `request_topup_url`, and a `GET /topup` route: an HTTPS link that answers 402
+  with an L402 challenge over the standard `purchase_credits` invoice and
+  credits the patron when it is paid. Its origin comes from the Oracle's
+  registered `service_url` for this operator; without one the tool answers
+  `topup_url_unavailable` before anything is invoiced. 0.135.0 makes the pricing
+  constraints do what their schemas say: a global `periodic_refresh` limit now
+  counts every patron's calls in its rolling `window_duration`;
+  `surge_pricing` counts a rolling `window` (`15m`, `1h`, `24h`) instead of the
+  current UTC hour; `happy_hour.max_discount` caps `percent_off` instead of
+  taking a further flat amount off; and a coupon use is spent only when the
+  coupon lowered the call's price. If a count a step needs can't be read, the
+  call is refused without charging. No table change.
+
+### Fixed
+
+- TheBrain API clients no longer keep cookies. api.bra.in sets Azure's
+  `ARRAffinity` cookie, and replaying it pinned every call in a patron's
+  hour-long session to one App Service instance, so one bad instance kept
+  failing that patron until the session expired.
+- A patron session's HTTP client is now closed when the session is replaced,
+  cleared or found expired, after a grace period for calls already using it.
+  Before, expired sessions' connection pools stayed open for the life of
+  the process.
+
 ## [1.18.4] — 2026-11-26
 
 ### Changed
