@@ -6,7 +6,7 @@ Characterization tests — see tests/test_pinned_thought_tools.py for the conven
 import httpx
 import pytest
 
-from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
+from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from thebrain_mcp.api.client import TheBrainAPIError
 
 
@@ -21,19 +21,32 @@ async def test_affinity_cookie_is_not_kept(brain_api, fake_brain: FakeBrain):
 
 
 @pytest.mark.parametrize("fault", [httpx.ReadTimeout, httpx.ConnectError])
-async def test_quirk_transport_faults_fail_once_without_retry(
+async def test_a_transport_blip_on_a_read_is_retried(
     brain_api, fake_brain: FakeBrain, fault: type[httpx.TransportError]
 ):
+    """D2, fixed: a read used to fail on its first transport fault."""
     fake_brain.inject("GET", r"^/thoughts/", raises=fault)
+
+    thought = await brain_api.get_thought(BRAIN_ID, HOME_ID)
+
+    assert thought.id == HOME_ID
+    assert len(fake_brain.requests) == 2
+
+
+async def test_a_lasting_transport_fault_fails_with_todays_message(
+    brain_api, fake_brain: FakeBrain
+):
+    fake_brain.inject("GET", r"^/thoughts/", raises=httpx.ReadTimeout, times=EVERY_ATTEMPT)
 
     with pytest.raises(TheBrainAPIError, match=r"^Request failed: simulated transport fault$"):
         await brain_api.get_thought(BRAIN_ID, HOME_ID)
 
-    assert len(fake_brain.requests) == 1
+    assert len(fake_brain.requests) == EVERY_ATTEMPT
 
 
 async def test_http_error_keeps_status_and_body_in_the_message(brain_api, fake_brain: FakeBrain):
-    fake_brain.inject("GET", r"^/thoughts/", status=503, body="Service Unavailable")
+    fake_brain.inject("GET", r"^/thoughts/", status=503, body="Service Unavailable",
+                      times=EVERY_ATTEMPT)
 
     with pytest.raises(TheBrainAPIError, match=r"^HTTP 503: Service Unavailable$"):
         await brain_api.get_thought(BRAIN_ID, HOME_ID)

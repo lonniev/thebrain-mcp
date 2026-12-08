@@ -8,7 +8,7 @@ purpose later — when it does, that PR updates the test and says so.
 
 import httpx
 
-from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
+from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from thebrain_mcp.api.client import TheBrainAPI
 from thebrain_mcp.tools.thoughts import (
     create_thought_tool,
@@ -62,9 +62,9 @@ class TestCreateThought:
     async def test_quirk_failed_follow_up_patch_loses_the_created_id(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """D1: the POST landed, the colour PATCH failed, and the tool reports a plain
-        failure with no id — so a caller that retries creates a duplicate."""
-        fake_brain.inject("PATCH", r"^/thoughts/", status=503, body="busy")
+        """D1: the POST landed, the colour PATCH kept failing, and the tool reports a
+        plain failure with no id — so a caller that retries creates a duplicate."""
+        fake_brain.inject("PATCH", r"^/thoughts/", status=503, body="busy", times=EVERY_ATTEMPT)
 
         result = await create_thought_tool(
             brain_api, BRAIN_ID, "Orphaned by error", background_color="#00ff00"
@@ -73,10 +73,23 @@ class TestCreateThought:
         assert result == {"success": False, "error": "HTTP 503: busy"}
         assert len(fake_brain.named("Orphaned by error")) == 1
 
+    async def test_a_transient_follow_up_patch_failure_is_retried(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        fake_brain.inject("PATCH", r"^/thoughts/", status=503, body="busy")
+
+        result = await create_thought_tool(
+            brain_api, BRAIN_ID, "Coloured", background_color="#00ff00"
+        )
+
+        assert result["success"] is True
+        assert fake_brain.thoughts[result["thought"]["id"]]["backgroundColor"] == "#00ff00"
+
     async def test_quirk_timeout_after_commit_reports_failure(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """The write landed but the answer was lost: the caller cannot tell."""
+        """The write landed but the answer was lost: the caller cannot tell. The
+        create is deliberately NOT resent, since it may have landed."""
         fake_brain.inject("POST", r"^/thoughts/", raises=httpx.ReadTimeout, commit=True)
 
         result = await create_thought_tool(brain_api, BRAIN_ID, "Landed anyway")
@@ -178,27 +191,36 @@ class TestSearch:
         assert before["count"] == 0
         assert after["count"] == 1
 
-    async def test_quirk_empty_body_500_is_not_retried(self, brain_api, fake_brain: FakeBrain):
-        """D2: one upstream blip is one tool failure."""
+    async def test_an_empty_body_500_is_retried(self, brain_api, fake_brain: FakeBrain):
+        """D2, fixed: one upstream blip used to be one tool failure."""
+        tid = fake_brain.seed_thought("Findable")
         fake_brain.inject("GET", r"^/search/", status=500)
+
+        result = await search_thoughts_tool(brain_api, BRAIN_ID, "Findable")
+
+        assert [r["thoughtId"] for r in result["results"]] == [tid]
+        assert len(fake_brain.calls("GET", r"^/search/")) == 2
+
+    async def test_a_lasting_500_fails_with_todays_message(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        fake_brain.inject("GET", r"^/search/", status=500, times=EVERY_ATTEMPT)
 
         result = await search_thoughts_tool(brain_api, BRAIN_ID, "anything")
 
         assert result == {"success": False, "error": EMPTY_500}
-        assert len(fake_brain.calls("GET", r"^/search/")) == 1
+        assert len(fake_brain.calls("GET", r"^/search/")) == EVERY_ATTEMPT
 
-    async def test_quirk_429_is_not_retried_and_retry_after_is_ignored(
+    async def test_a_429_waits_its_retry_after_then_retries(
         self, brain_api, fake_brain: FakeBrain
     ):
+        """D2, fixed: a 429 used to fail at once, ignoring Retry-After."""
         fake_brain.inject("GET", r"^/search/", status=429, headers={"Retry-After": "1"})
 
-        result = await search_thoughts_tool(brain_api, BRAIN_ID, "anything")
+        result = await search_thoughts_tool(brain_api, BRAIN_ID, "Home")
 
-        assert result == {
-            "success": False,
-            "error": f"HTTP 429: (empty body) for GET /search/{BRAIN_ID}",
-        }
-        assert len(fake_brain.calls("GET", r"^/search/")) == 1
+        assert result["success"] is True
+        assert fake_brain.slept == [1.0]
 
 
 class TestGetThoughtByName:

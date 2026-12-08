@@ -3,7 +3,7 @@
 import httpx
 import pytest
 
-from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
+from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
 
 
@@ -42,7 +42,7 @@ async def test_create_escapes_html_entities_and_omitted_actype_is_private(brain_
 
 
 async def test_fault_before_commit_writes_nothing(brain_api, fake_brain: FakeBrain):
-    fake_brain.inject("POST", r"^/thoughts/", raises=httpx.ConnectError)
+    fake_brain.inject("POST", r"^/thoughts/", raises=httpx.ConnectError, times=EVERY_ATTEMPT)
 
     with pytest.raises(TheBrainAPIError):
         await brain_api.create_thought(BRAIN_ID, {"name": "Never", "kind": 1, "acType": 0})
@@ -51,7 +51,7 @@ async def test_fault_before_commit_writes_nothing(brain_api, fake_brain: FakeBra
 
 
 async def test_fault_is_spent_after_its_times(brain_api, fake_brain: FakeBrain):
-    fake_brain.inject("GET", r"^/thoughts/", status=500, times=2)
+    fake_brain.inject("GET", r"^/thoughts/", status=400, times=2)
 
     for _ in range(2):
         with pytest.raises(TheBrainAPIError):
