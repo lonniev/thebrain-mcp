@@ -243,6 +243,7 @@ class FakeBrain:
     _ROUTES: list[tuple[str, str, str]] = [
         ("GET", r"^/brains/(?P<b>[^/]+)$", "_get_brain"),
         ("GET", r"^/brains/(?P<b>[^/]+)/modifications$", "_get_modifications"),
+        ("GET", r"^/brains/(?P<b>[^/]+)/statistics$", "_get_statistics"),
         ("GET", r"^/thoughts/(?P<b>[^/]+)/types$", "_get_types"),
         ("GET", r"^/thoughts/(?P<b>[^/]+)/tags$", "_get_tags"),
         ("GET", r"^/thoughts/(?P<b>[^/]+)/(?P<t>[^/]+)/graph$", "_get_graph"),
@@ -297,6 +298,10 @@ class FakeBrain:
 
     def _get_brain(self, request: httpx.Request, b: str) -> httpx.Response:
         return self._json({"id": BRAIN_ID, "name": "Fake Brain", "homeThoughtId": HOME_ID})
+
+    def _get_statistics(self, request: httpx.Request, b: str) -> httpx.Response:
+        return self._json({"brainId": BRAIN_ID, "brainName": "Fake Brain",
+                           "thoughts": len(self.thoughts), "links": len(self.links)})
 
     def _get_modifications(self, request: httpx.Request, b: str) -> httpx.Response:
         q = self._query(request)
