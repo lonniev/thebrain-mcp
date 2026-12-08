@@ -55,6 +55,9 @@ def _mock_api(graph: ThoughtGraph | None = None) -> AsyncMock:
         api.get_thought_graph = AsyncMock(return_value=graph)
     api.delete_link_verified = AsyncMock(return_value={"success": True})
     api.create_link = AsyncMock(return_value={"id": "new-link-id"})
+    # Moving a link with one PATCH is refused here, so these tests drive the
+    # delete-and-create path; tests/test_api_v2.py covers the move.
+    api.update_link = AsyncMock(side_effect=TheBrainAPIError("link move refused"))
     reads_back_updates(api)
     return api
 

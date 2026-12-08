@@ -33,6 +33,7 @@ from thebrain_mcp.brainquery.ir import (
     collect_variables,
 )
 from thebrain_mcp.tools.idempotent import create_thought_once, find_named
+from thebrain_mcp.tools.morpher import retype_by_link
 from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, has_fields, poll
 
 logger = logging.getLogger(__name__)
@@ -1030,12 +1031,19 @@ async def _execute_set(
                 }
                 if "typeId" in updates:
                     persisted = read_back is not None and read_back.type_id == updates["typeId"]
+                    if not persisted and (retyped := await retype_by_link(
+                        api, brain_id, thought.id, updates["typeId"]
+                    )):
+                        persisted = True
+                        entry["typeChangeVia"] = "type_link"
+                        if has_fields(retyped, updates):
+                            entry["status"] = CONFIRMED
                     entry["typeChangePersisted"] = persisted
                     if not persisted:
                         result.errors.append(
                             f"Type change for thought {thought.id} did not persist: TheBrain "
                             f"accepted the request to set type {updates['typeId']!r} but "
-                            "did not apply it."
+                            "did not apply it, nor did a type link set it."
                         )
                         updates = {k: v for k, v in updates.items() if k != "typeId"}
 

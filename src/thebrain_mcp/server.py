@@ -917,7 +917,8 @@ async def append_to_note(
 
     Args:
         thought_id: The ID of the thought
-        markdown: Markdown content to append
+        markdown: Markdown content to append. TheBrain starts it on a new
+            paragraph unless it begins with a line break.
         brain_id: The ID of the brain (uses active brain if not specified)
     """
     api = await _ensure_session(npub)

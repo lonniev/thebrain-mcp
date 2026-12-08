@@ -211,7 +211,7 @@ async def test_an_append_that_did_not_land_is_sent_again(brain_api, fake_brain: 
     result = await append_to_note_tool(brain_api, BRAIN_ID, tid, "Once.")
 
     assert result["success"] is True
-    assert fake_brain.notes[tid] == "Before.Once."
+    assert fake_brain.notes[tid] == "Before.\n\nOnce."
     assert len(fake_brain.calls("POST", r"/append$")) == 2
 
 

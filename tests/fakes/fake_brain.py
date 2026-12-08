@@ -1,7 +1,8 @@
 """An in-memory TheBrain cloud API, served to the real client through httpx.MockTransport.
 
 It models what the client has to survive rather than an idealised REST API
-(sources: https://api.bra.in/v1/docs.json and docs/upstream-limitations.md):
+(sources: https://api.bra.in/v1/docs.json, docs-v2.json and docs/upstream-limitations.md).
+It answers both API versions: v1 at the unversioned paths, v2 under ``/v2/``.
 
 * **Two read paths lag the command store.** ``GET .../graph`` reads a projection that
   trails writes by ``graph_lag`` seconds; ``/search`` and ``?nameExact`` read an index
@@ -12,6 +13,13 @@ It models what the client has to survive rather than an idealised REST API
   links refuse DELETE with 400 (#186) and so does an already-gone link (the "ghost");
   POST /links upserts the pair; nameExact answers only the first match; a URL attached
   twice is attached twice (v1).
+* **v2 differences.** A v2 PATCH refuses (400, nothing applied) a path it can't
+  patch; omitted acType means public; names over 1024 characters are refused;
+  times end in ``Z``; link thickness reads in pixels (null: default) where v1
+  reads hundredths (-1: default); a note append starts a new paragraph; a URL
+  already attached answers 409 ``UrlAlreadyAttached`` with its ``attachmentId``.
+  Both versions move a link end or change its relation with a one-path PATCH, and
+  a ``relation`` 2 link to a type sets the thought's type.
 * **Faults.** ``inject()`` answers a matching request with a status (5xx, 429 with
   ``Retry-After``…) or raises an httpx transport exception, either before the write
   commits or after it (a timeout on a write that landed).
@@ -44,12 +52,16 @@ AFFINITY_COOKIE = "ARRAffinity=instance-a; Path=/; HttpOnly; Secure; Domain=api.
 EVERY_ATTEMPT = RetryPolicy().max_attempts
 
 # Modification log codes and entity types (api.bra.in docs).
-CREATED, DELETED, CHANGED_NAME, SET_TYPE = 101, 102, 103, 203
+CREATED, DELETED, CHANGED_NAME, SET_TYPE, MOVED_LINK = 101, 102, 103, 203, 402
 THOUGHT, LINK = 2, 3
 
 # PATCH paths a v1 thought patch applies; anything else is ignored, as v1 does.
 _THOUGHT_PATHS = {"name", "label", "typeId", "foregroundColor", "backgroundColor", "acType", "kind"}
-_LINK_PATHS = {"name", "color", "thickness", "direction", "relation", "typeId", "kind"}
+_LINK_PATHS = {"name", "color", "thickness", "direction", "relation", "typeId", "kind",
+               "thoughtIdA", "thoughtIdB"}
+# A link patch may change at most one of these (both versions document this).
+_LINK_ENDS = {"thoughtIdA", "thoughtIdB", "relation"}
+MAX_NAME_V2 = 1024
 
 
 @dataclass
@@ -87,12 +99,16 @@ class FakeBrain:
         self.modifications: list[dict[str, Any]] = []
         self.undeletable_links: set[str] = set()
         self.refuse_retype: set[str] = set()
+        # Thoughts whose type a relation-2 "type link" accepts but does not set.
+        self.refuse_type_link: set[str] = set()
         # TheBrain documents no body for an attach answer; clear this to answer without the id.
         self.attach_answers_with_id = True
         self.requests: list[httpx.Request] = []
         self.slept: list[float] = []
         self._faults: list[_Fault] = []
         self.transport = httpx.MockTransport(self._handle)
+        # The API version of the request being answered ("v1" or "v2").
+        self.version = "v1"
         self.seed_thought("Home", thought_id=HOME_ID)
 
     # ------------------------------------------------------------------ clock
@@ -208,10 +224,18 @@ class FakeBrain:
         self._faults.append(_Fault(method.upper(), re.compile(path), status, body,
                                    headers or {}, raises, commit, times))
 
+    @staticmethod
+    def _split_version(path: str) -> tuple[str, str]:
+        """(version, unversioned path). Fault and call patterns match the latter."""
+        if path.startswith("/v2/"):
+            return "v2", path[len("/v2"):]
+        return "v1", path
+
     def _take_fault(self, request: httpx.Request) -> _Fault | None:
+        path = self._split_version(request.url.path)[1]
         for fault in self._faults:
             if (fault.times > 0 and fault.method == request.method
-                    and fault.pattern.search(request.url.path)):
+                    and fault.pattern.search(path)):
                 fault.times -= 1
                 return fault
         return None
@@ -219,7 +243,8 @@ class FakeBrain:
     def calls(self, method: str, path: str) -> list[httpx.Request]:
         """Recorded requests matching ``method`` and a path regex."""
         rx = re.compile(path)
-        return [r for r in self.requests if r.method == method and rx.search(r.url.path)]
+        return [r for r in self.requests
+                if r.method == method and rx.search(self._split_version(r.url.path)[1])]
 
     # ------------------------------------------------------------------ transport
 
@@ -269,8 +294,9 @@ class FakeBrain:
     ]
 
     def _route(self, request: httpx.Request) -> httpx.Response:
+        self.version, path = self._split_version(request.url.path)
         for method, pattern, name in self._ROUTES:
-            match = re.match(pattern, request.url.path)
+            match = re.match(pattern, path)
             if method == request.method and match:
                 handler: Callable[..., httpx.Response] = getattr(self, name)
                 return handler(request, **match.groupdict())
@@ -278,9 +304,29 @@ class FakeBrain:
 
     # ------------------------------------------------------------------ helpers
 
+    def _json(self, data: Any, status: int = 200) -> httpx.Response:
+        return httpx.Response(status, json=self._as_version(data))
+
+    def _as_version(self, data: Any) -> Any:
+        """Render stored records the way the requested API version reads them."""
+        if isinstance(data, list):
+            return [self._as_version(x) for x in data]
+        if not isinstance(data, dict):
+            return data
+        out = {k: self._as_version(v) for k, v in data.items()}
+        if "thickness" in out:
+            px = out["thickness"]
+            if self.version == "v1":
+                out["thickness"] = -1 if px is None else round(px * 100)
+        if self.version == "v2":
+            for k, v in out.items():
+                if k.endswith("DateTime") and isinstance(v, str):
+                    out[k] = v + "Z"
+        return out
+
     @staticmethod
-    def _json(data: Any, status: int = 200) -> httpx.Response:
-        return httpx.Response(status, json=data)
+    def _bad_request() -> httpx.Response:
+        return httpx.Response(400, text="Bad Request")
 
     @staticmethod
     def _ok() -> httpx.Response:
@@ -335,11 +381,15 @@ class FakeBrain:
         source = body.get("sourceThoughtId")
         if source and source not in self.thoughts:
             return self._missing()
+        if self.version == "v2" and len(body["name"]) > MAX_NAME_V2:
+            return self._bad_request()
         tid = str(uuid.uuid4())
         label = body.get("label")
+        # v1: an omitted acType is private; v2: omitted or null is public.
+        ac_type = body.get("acType") or 0 if self.version == "v2" else body.get("acType", 1)
         record = self._thought_record(
             tid, html.escape(body["name"]), kind=body.get("kind", 1),
-            type_id=body.get("typeId"), ac_type=body.get("acType", 1),
+            type_id=body.get("typeId"), ac_type=ac_type,
             label=html.escape(label) if isinstance(label, str) else label,
         )
         self._commit(lambda s: s.thoughts.__setitem__(tid, dict(record)))
@@ -356,6 +406,8 @@ class FakeBrain:
         for op in json.loads(request.content):
             key = op["path"].lstrip("/")
             if key not in _THOUGHT_PATHS:
+                if self.version == "v2":
+                    return self._bad_request()  # v2 refuses the patch; nothing applied
                 continue  # v1 ignores what it cannot patch
             if key == "typeId" and t in self.refuse_retype:
                 continue  # accepted, silently not applied (#187)
@@ -451,6 +503,15 @@ class FakeBrain:
         a, other = body["thoughtIdA"], body["thoughtIdB"]
         if a not in self.thoughts or other not in self.thoughts:
             return self._missing()
+        if body["relation"] == 2 and self.thoughts[other]["kind"] == 2:
+            # A "type link": sets A's type, replacing the one it had. What id the
+            # API answers for it is not documented; this answers a fresh one.
+            if a in self.refuse_type_link:
+                return self._json({"id": str(uuid.uuid4())})
+            stamp = self._stamp()
+            self._commit(lambda s: s.thoughts[a].update(typeId=other, modificationDateTime=stamp))
+            self._log_mod(a, THOUGHT, SET_TYPE, new=other)
+            return self._json({"id": str(uuid.uuid4())})
         return self._json({"id": self._add_link(a, other, body["relation"], body.get("name"))})
 
     def _get_link(self, request: httpx.Request, b: str, l: str) -> httpx.Response:  # noqa: E741
@@ -466,9 +527,24 @@ class FakeBrain:
     def _patch_link(self, request: httpx.Request, b: str, l: str) -> httpx.Response:  # noqa: E741
         if l not in self.links:
             return self._missing()
-        changes = {op["path"].lstrip("/"): op.get("value") for op in json.loads(request.content)
+        ops = json.loads(request.content)
+        paths = [op["path"].lstrip("/") for op in ops]
+        if len(_LINK_ENDS.intersection(paths)) > 1:
+            return self._bad_request()
+        if self.version == "v2" and not _LINK_PATHS.issuperset(paths):
+            return self._bad_request()
+        changes = {op["path"].lstrip("/"): op.get("value") for op in ops
                    if op["path"].lstrip("/") in _LINK_PATHS}
+        for end in ("thoughtIdA", "thoughtIdB"):
+            if end in changes and changes[end] not in self.thoughts:
+                return self._missing()
+            if end in changes and l in self.undeletable_links:
+                # Assumed: a desktop-synced link that refuses DELETE refuses a move too.
+                return self._bad_request()
         self._commit(lambda s: s.links.get(l, {}).update(changes))
+        if {"thoughtIdA", "thoughtIdB"} & changes.keys():
+            moved = {**self.links[l]}
+            self._log_mod(l, LINK, MOVED_LINK, a=moved["thoughtIdA"], b=moved["thoughtIdB"])
         return self._ok()
 
     def _delete_link(self, request: httpx.Request, b: str, l: str) -> httpx.Response:  # noqa: E741
@@ -496,8 +572,11 @@ class FakeBrain:
     def _append_note(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         if t not in self.thoughts:
             return self._missing()
+        before, text = self.notes.get(t, ""), json.loads(request.content)["markdown"]
+        if self.version == "v2" and before and not text.startswith(("\n", "\r")):
+            text = "\n\n" + text  # v2 starts the text on a paragraph of its own
         # v1 adds the text straight after the note's last character.
-        self.notes[t] = self.notes.get(t, "") + json.loads(request.content)["markdown"]
+        self.notes[t] = before + text
         return self._ok()
 
     # ------------------------------------------------------------------ attachments
@@ -515,7 +594,12 @@ class FakeBrain:
 
     def _attach_url(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         q = self._query(request)
-        # v1 attaches a URL the thought already has again (v2 answers 409).
+        if self.version == "v2":
+            for a in self.attachments.values():
+                if a["sourceId"] == t and a["type"] == 3 and _same_url(a["location"], q["url"]):
+                    return self._json({"error": "UrlAlreadyAttached", "attachmentId": a["id"]},
+                                      status=409)
+        # v1 attaches a URL the thought already has again.
         return self._new_attachment(t, q.get("name", q["url"]), q["url"], kind=3)
 
     def _attach_file(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
@@ -533,3 +617,9 @@ class FakeBrain:
 
     def _list_attachments(self, request: httpx.Request, b: str, t: str) -> httpx.Response:
         return self._json([a for a in self.attachments.values() if a["sourceId"] == t])
+
+
+def _same_url(x: str, y: str) -> bool:
+    """URLs equal but for the host's letter case, as v2's duplicate check compares them."""
+    px, py = httpx.URL(x), httpx.URL(y)
+    return px.copy_with(host=px.host.lower()) == py.copy_with(host=py.host.lower())

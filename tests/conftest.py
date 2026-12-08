@@ -35,3 +35,16 @@ async def brain_api(fake_brain: FakeBrain):
     )
     yield api
     await api.close()
+
+
+@pytest.fixture
+async def brain_api_v1(fake_brain: FakeBrain):
+    """``brain_api`` speaking API v1, for behaviour that differs between versions."""
+    api = TheBrainAPI(
+        "fake-key",
+        transport=fake_brain.transport,
+        retry_policy=RetryPolicy(sleep=fake_brain.sleep),
+        api_version="v1",
+    )
+    yield api
+    await api.close()

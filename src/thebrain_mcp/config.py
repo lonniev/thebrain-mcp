@@ -7,6 +7,8 @@ are delivered via Secure Courier credential templates.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +32,8 @@ class Settings(BaseSettings):
 
     # ── TheBrain API (tuning with default) ───────────────────────────
     thebrain_api_url: str = "https://api.bra.in"
+    # "v1" falls back to the unversioned API should v2 misbehave.
+    thebrain_api_version: Literal["v1", "v2"] = "v2"
 
     # ── Credit economics (tuning with defaults) ──────────────────────
     credit_ttl_seconds: int | None = 604800  # 7 days

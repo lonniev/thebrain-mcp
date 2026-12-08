@@ -60,6 +60,7 @@ class TestBrainQueryWrites:
         fake_brain.seed_thought("Person", kind=2)
         tid = fake_brain.seed_thought("Untyped")
         fake_brain.refuse_retype.add(tid)
+        fake_brain.refuse_type_link.add(tid)
 
         result = await bql(brain_api, 'MATCH (p {name: "Untyped"}) SET p:Person RETURN p')
 

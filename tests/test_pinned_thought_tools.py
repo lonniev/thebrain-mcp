@@ -126,6 +126,7 @@ class TestUpdateThought:
         type_id = fake_brain.seed_thought("Person", kind=2)
         tid = fake_brain.seed_thought("Ada")
         fake_brain.refuse_retype.add(tid)
+        fake_brain.refuse_type_link.add(tid)
 
         result = await update_thought_tool(brain_api, BRAIN_ID, tid, type_id=type_id)
 

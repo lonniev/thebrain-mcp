@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -36,9 +36,14 @@ from thebrain_mcp.api.models import (
 )
 from thebrain_mcp.api.recent import RecentWrites
 from thebrain_mcp.api.retry import Replay, RetryPolicy, may_have_applied, replay_for
-from thebrain_mcp.utils.constants import MIME_TYPES, SearchResultType
+from thebrain_mcp.utils.constants import MIME_TYPES, AccessType, SearchResultType
 
 logger = logging.getLogger(__name__)
+
+ApiVersion = Literal["v1", "v2"]
+DEFAULT_API_VERSION: ApiVersion = "v2"
+# v1 lives at the unversioned paths; v2 under /v2/.
+_PATH_PREFIX: dict[str, str] = {"v1": "", "v2": "/v2"}
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -105,7 +110,8 @@ def _http_error(method: str, endpoint: str, exc: httpx.HTTPStatusError) -> TheBr
     """Type an upstream HTTP error, keeping the :func:`_format_http_error` message."""
     status = exc.response.status_code
     message = _format_http_error(method, endpoint, exc)
-    where = {"status": status, "method": method, "endpoint": endpoint}
+    where = {"status": status, "method": method, "endpoint": endpoint,
+             "body": exc.response.text}
     if status == 404:
         return TheBrainNotFoundError(message, **where)
     if status == 429:
@@ -114,6 +120,23 @@ def _http_error(method: str, endpoint: str, exc: httpx.HTTPStatusError) -> TheBr
     if status >= 500:
         return TheBrainUpstreamError(message, **where)
     return TheBrainHTTPError(message, **where)
+
+
+def _already_attached(error: TheBrainHTTPError) -> str | None:
+    """The attachment id in v2's 409 UrlAlreadyAttached answer, if that is what *error* is.
+
+    The answer's shape is not documented beyond "error 'UrlAlreadyAttached'
+    with the attachmentId", so both ``attachmentId`` and ``id`` are accepted.
+    """
+    if error.status != 409:
+        return None
+    try:
+        answer = json.loads(error.body)
+    except ValueError:
+        return None
+    if not isinstance(answer, dict) or answer.get("error") != "UrlAlreadyAttached":
+        return None
+    return answer.get("attachmentId") or answer.get("id")
 
 
 class _RejectAllCookies(http.cookiejar.DefaultCookiePolicy):
@@ -158,6 +181,7 @@ class TheBrainAPI:
         base_url: str = "https://api.bra.in",
         transport: httpx.AsyncBaseTransport | None = None,
         retry_policy: RetryPolicy | None = None,
+        api_version: ApiVersion = DEFAULT_API_VERSION,
     ) -> None:
         """Initialize TheBrain API client.
 
@@ -168,9 +192,16 @@ class TheBrainAPI:
                 MockTransport here. Production uses httpx's default.
             retry_policy: Bounds on resending failed calls; see
                 :mod:`thebrain_mcp.api.retry`.
+            api_version: "v2" (paths under /v2/) or "v1" (the unversioned
+                paths). Endpoints below are written without the prefix; it is
+                added when a request is sent, so messages read the same.
         """
         self.api_key = api_key
         self.base_url = base_url
+        self.api_version = api_version
+        if api_version not in _PATH_PREFIX:
+            raise ValueError(f"Unknown TheBrain API version {api_version!r}; use 'v1' or 'v2'.")
+        self._prefix = _PATH_PREFIX[api_version]
         self.retry_policy = retry_policy or RetryPolicy()
         # This session's recent creates, renames and deletes, merged into
         # name lookups and search while the index catches up.
@@ -182,6 +213,10 @@ class TheBrainAPI:
             transport=transport,
             cookies=http.cookiejar.CookieJar(policy=_RejectAllCookies()),
         )
+
+    def path(self, endpoint: str) -> str:
+        """The URL path that reaches *endpoint* in this client's API version."""
+        return f"{self._prefix}{endpoint}"
 
     async def close(self) -> None:
         """Close the HTTP client."""
@@ -258,7 +293,7 @@ class TheBrainAPI:
     ) -> Any:
         """Send one request and parse its answer, raising typed TheBrainAPIErrors."""
         try:
-            response = await self.client.request(method=method, url=endpoint, **request)
+            response = await self.client.request(method=method, url=self.path(endpoint), **request)
             response.raise_for_status()
             return parse(response)
         except httpx.HTTPStatusError as e:
@@ -384,9 +419,13 @@ class TheBrainAPI:
         PATCH does not. When the caller supplies those characters we immediately
         re-PATCH the verbatim values so the thought round-trips the same way
         ``update_thought`` does.
+
+        A create that names no ``acType`` is private, as v1 makes it; v2 would
+        make it public, so the default is sent explicitly.
         """
         _validate_uuid(brain_id, "brain_id")
-        data = await self._request("POST", f"/thoughts/{brain_id}", json_data=thought_data)
+        body = {"acType": int(AccessType.PRIVATE), **thought_data}
+        data = await self._request("POST", f"/thoughts/{brain_id}", json_data=body)
 
         thought_id = data.get("id") if isinstance(data, dict) else None
         if thought_id:
@@ -706,9 +745,15 @@ class TheBrainAPI:
         params = {"url": url}
         if name:
             params["name"] = name
-        return await self._request(
-            "POST", f"/attachments/{brain_id}/{thought_id}/url", params=params
-        )
+        try:
+            return await self._request(
+                "POST", f"/attachments/{brain_id}/{thought_id}/url", params=params
+            )
+        except TheBrainHTTPError as e:
+            existing = _already_attached(e)
+            if existing is None:
+                raise
+            return {"id": existing, "alreadyAttached": True}
 
     async def get_attachment(self, brain_id: str, attachment_id: str) -> Attachment:
         """Get attachment metadata."""

@@ -56,6 +56,8 @@ async def test_measures_the_fakes_lags_and_cleans_up():
     assert lags["link"]["by_pair"]["max"] == 0
     assert all(s["n"] == 2 and s["missed"] == 0 for p in lags.values() for s in p.values())
     assert summary["delete_missing_thought"] == {"status": 404, "body": ""}
+    assert summary["api_version"] == "v2"
+    assert all(r.url.path.startswith("/v2/") for r in fake.requests)
     assert summary["cleanup_failures"] == []
     assert list(fake.thoughts) == [HOME_ID]
 

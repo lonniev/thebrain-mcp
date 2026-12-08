@@ -138,7 +138,25 @@ class TestNotes:
             "message": f"Content appended to note for thought {tid}",
             "thoughtId": tid,
         }
-        assert fake_brain.notes[tid] == "First.Second."  # v1: no separator
+        assert fake_brain.notes[tid] == "First.\n\nSecond."  # v2: a paragraph of its own
+
+    async def test_v1_append_has_no_separator(self, brain_api_v1, fake_brain: FakeBrain):
+        tid = fake_brain.seed_thought("Noted")
+
+        await create_or_update_note_tool(brain_api_v1, BRAIN_ID, tid, "First.")
+        await append_to_note_tool(brain_api_v1, BRAIN_ID, tid, "Second.")
+
+        assert fake_brain.notes[tid] == "First.Second."
+
+    async def test_append_starting_with_a_line_break_adds_no_paragraph(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        tid = fake_brain.seed_thought("Noted")
+        fake_brain.notes[tid] = "First."
+
+        await append_to_note_tool(brain_api, BRAIN_ID, tid, "\nSecond.")
+
+        assert fake_brain.notes[tid] == "First.\nSecond."
 
     async def test_append_after_lost_answer_is_not_doubled(
         self, brain_api, fake_brain: FakeBrain
@@ -172,13 +190,29 @@ class TestAttachments:
             "attachment": {"id": aid, "url": "https://x.test", "name": "X", "thoughtId": tid},
         }
 
-    async def test_quirk_same_url_twice_attaches_twice(self, brain_api, fake_brain: FakeBrain):
+    async def test_quirk_v1_same_url_twice_attaches_twice(
+        self, brain_api_v1, fake_brain: FakeBrain
+    ):
         tid = fake_brain.seed_thought("Linked")
 
-        await add_url_attachment_tool(brain_api, BRAIN_ID, tid, "https://x.test")
-        await add_url_attachment_tool(brain_api, BRAIN_ID, tid, "https://x.test")
+        await add_url_attachment_tool(brain_api_v1, BRAIN_ID, tid, "https://x.test")
+        await add_url_attachment_tool(brain_api_v1, BRAIN_ID, tid, "https://x.test")
 
         assert len(fake_brain.attachments) == 2
+
+    async def test_same_url_twice_answers_the_attachment_it_has(
+        self, brain_api, fake_brain: FakeBrain
+    ):
+        tid = fake_brain.seed_thought("Linked")
+
+        first = await add_url_attachment_tool(brain_api, BRAIN_ID, tid, "https://x.test/p")
+        again = await add_url_attachment_tool(brain_api, BRAIN_ID, tid, "https://X.TEST/p")
+
+        (aid,) = fake_brain.attachments
+        assert first["attachment"]["id"] == again["attachment"]["id"] == aid
+        assert "alreadyAttached" not in first
+        assert again["alreadyAttached"] is True
+        assert again["status"] == "confirmed"
 
     async def test_file_attach_and_delete(self, brain_api, fake_brain: FakeBrain, tmp_path):
         tid = fake_brain.seed_thought("Filed")
