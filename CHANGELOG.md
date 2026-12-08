@@ -5,6 +5,93 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Changes not yet released live in `changelog.d/`, one file per change — see the README there for why, and `scripts/changelog.py` for what folds them in at release time.
 
+## [1.20.0] — 2026-12-08
+
+### Added
+
+- `scripts/probe_consistency.py` measures how long TheBrain's read paths (by
+  id, graph, nameExact, search, change log) take to show creates, renames,
+  links and deletes. It also records what deleting a missing thought answers,
+  then cleans up. It only runs against a brain whose exact name is passed in
+  and that holds few thoughts. `docs/upstream-limitations.md` §5 says how to
+  run it. The test suite exercises it against the fake TheBrain.
+
+- Each patron session remembers the thoughts it created, renamed or deleted
+  in the last 60 s (up to 500, using tollbooth-dpyc's `SessionCache`) and
+  merges them into name lookups and search while TheBrain's index catches up.
+  A thought you just made is found by `get_thought_by_name`, `search_thoughts`,
+  BQL and wikilinks at once (marked `source: "session_overlay"` in search and
+  listed first). A thought you just deleted, or the old name of one you just
+  renamed, is no longer returned. Every overlay hit is read back by id first.
+- `search_thoughts` adds `indexLagSeconds: 15` when this session wrote in the
+  last 15 s. When a names-only search finds nothing, it tries the exact-name
+  lookup and returns that hit with `source: "name_exact"`.
+
+- Every write tool's successful answer now carries `status` alongside the
+  unchanged `success`: `confirmed` once a read by id shows the change, or
+  `accepted_pending` when TheBrain accepted the write but no read by id showed
+  it within about 3 s (reads at 0, 0.2, 0.6, 1.4 and 3 s). Thought, link, note
+  and attachment creates, updates and deletes, reparents and morphs, and each
+  `brain_query` SET entry are all checked.
+- URL and file attach tools return the new attachment's `id` (D11). When
+  TheBrain's answer has no id, it is found in the thought's attachment list.
+
+### Changed
+
+- The lag warnings now rest on measurements. On 2026-12-08 the consistency probe,
+  run live on API v1 and v2, found the graph showing every write within 0.3-0.5 s
+  and the name and search index showing creates and renames after a median of
+  3-7 s (worst seen 8 s). The old "hours-to-days" graph warning is gone from the
+  server instructions, tool descriptions and `docs/upstream-limitations.md`,
+  which now holds the measured tables (§5). Large and desktop-synced brains were
+  not measured, and the docs say so.
+- The probe names everything it makes `zz-lag-probe-…`, polls every 0.5 s by
+  default (0.25 s drew HTTP 429), waits out rate limits when it deletes what it
+  made, asks again when a missing-thought delete is rate limited, and prints
+  `CLEANUP FAILED` with the ids if a delete never succeeds.
+
+- The server now speaks TheBrain API v2 (`/v2/` paths). Set
+  `THEBRAIN_API_VERSION=v1` to go back. Times, the private default for new
+  thoughts and repeated URL attachments keep their v1 behaviour (a repeated
+  URL now answers the attachment it has, with `alreadyAttached: true`).
+  Changed outputs: link thickness reads in pixels (`null` for the default),
+  note appends start a new paragraph, and v2 refuses with 400 a PATCH naming a
+  path it can't patch and a name over 1024 characters.
+- Reparenting a thought with one parent moves its link with a single PATCH
+  (`moved_link_id`), falling back to delete-and-create. A retype TheBrain
+  refuses to PATCH is retried as a type link (`typeChangeVia: "type_link"`).
+  See `docs/upstream-limitations.md` §6.
+
+### Fixed
+
+- A create whose answer was lost (a 5xx, or a timeout after sending) is looked
+  for before anything is sent again: in the source thought's graph, the name
+  index, then the change log. If it landed it is returned with
+  `deduplicated: true`, and its #207 name repair is redone. If the change log
+  shows it did not land, it is sent once more (D1).
+- A create whose follow-up PATCH fails (the #207 name repair, thought colours,
+  link styling) still fails, but the result now carries the new `id` and the
+  `pending` fields, so callers update it instead of creating a twin (D1).
+- `brain_query` MERGE, `event_for_person` (person, Year, Month and Day) and
+  `scan_orphans` (the Orphanage) look for an existing thought under its parent
+  or linked thought first, then in the name index, then among creates in the
+  change log over the last 30 s. A thought made seconds earlier is no longer
+  duplicated because the name index had not caught up (D4, #188).
+- MERGE checks whether a link exists by reading it by pair
+  (`GET /links/{brain}/{A}/{B}`) instead of through the lagging graph.
+- An append whose answer was lost is checked against the note read just
+  before it: if the text landed it is not sent again; if the note is
+  unchanged it is sent once more (D12).
+
+- `update_thought` reads every changed field back, not only a type change, and
+  `brain_query` SET now catches a type change TheBrain silently refused (#187):
+  the entry says `typeChangePersisted: false`, the query lists the error, and
+  the returned thought keeps its old type (D5).
+- Deleting a link TheBrain refused (HTTP 400) is no longer reported as done
+  when the read that checks for a stale link fails; only a 404 on that read
+  means the link is gone. A 400 is now recognised by its HTTP status, not by
+  "400" appearing in an error message (D7).
+
 ## [1.19.0] — 2026-12-08
 
 ### Added
