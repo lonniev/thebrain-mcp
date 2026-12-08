@@ -32,7 +32,7 @@ def since_marker(skew_seconds: int = 5) -> str:
     return marker.isoformat()
 
 
-def _parse_naive(iso: str | None) -> datetime | None:
+def parse_naive(iso: str | None) -> datetime | None:
     """Best-effort parse of an ISO string to a naive datetime, or None."""
     if not iso:
         return None
@@ -93,7 +93,7 @@ async def change_confirmed(
     (with an ``error`` key if the log itself could not be read).
     """
     wanted = set(mod_types)
-    since_dt = _parse_naive(since)
+    since_dt = parse_naive(since)
     last_error: str | None = None
 
     for attempt in range(max(1, retries)):

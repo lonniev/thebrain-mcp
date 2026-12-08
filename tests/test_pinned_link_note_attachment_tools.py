@@ -36,10 +36,10 @@ class TestCreateLink:
         assert len(fake_brain.links) == 1
         assert fake_brain.links[first["link"]["id"]]["relation"] == 1
 
-    async def test_quirk_failed_visual_patch_loses_the_link_id(
+    async def test_failed_visual_patch_keeps_the_link_id(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """D1 for links: the link exists, the tool says it failed and drops the id."""
+        """D1 fixed for links: the link exists, so the failure carries its id."""
         a, b = fake_brain.seed_thought("A"), fake_brain.seed_thought("B")
         fake_brain.inject(
             "PATCH", r"^/links/", status=502, body="bad gateway", times=EVERY_ATTEMPT
@@ -47,8 +47,14 @@ class TestCreateLink:
 
         result = await create_link_tool(brain_api, BRAIN_ID, a, b, 3, color="#123456")
 
-        assert result == {"success": False, "error": "HTTP 502: bad gateway"}
-        assert len(fake_brain.links) == 1
+        (lid,) = fake_brain.links
+        assert result == {
+            "success": False,
+            "error": f"Link {lid} was created, but setting its color failed: HTTP 502: "
+                     "bad gateway. It exists: do not create it again; update it by id instead.",
+            "link": {"id": lid},
+            "pending": ["color"],
+        }
 
 
 class TestUpdateLink:
@@ -134,19 +140,20 @@ class TestNotes:
         }
         assert fake_brain.notes[tid] == "First.Second."  # v1: no separator
 
-    async def test_quirk_append_after_lost_answer_duplicates_text(
+    async def test_append_after_lost_answer_is_not_doubled(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """D12: append is not idempotent; a caller retrying a timed-out append
-        doubles the text."""
+        """D12 fixed: the append whose answer was lost is found in the note, so it
+        succeeds and the caller has no reason to retry it."""
         tid = fake_brain.seed_thought("Twice")
         fake_brain.inject("POST", r"/append$", status=504, commit=True)
 
         first = await append_to_note_tool(brain_api, BRAIN_ID, tid, "Once.")
-        await append_to_note_tool(brain_api, BRAIN_ID, tid, "Once.")
 
-        assert first["success"] is False
-        assert fake_brain.notes[tid] == "Once.Once."
+        assert first["success"] is True
+        assert first["status"] == "confirmed"
+        assert fake_brain.notes[tid] == "Once."
+        assert len(fake_brain.calls("POST", r"/append$")) == 1
 
 
 class TestAttachments:

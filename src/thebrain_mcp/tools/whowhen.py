@@ -6,6 +6,7 @@ from typing import Any
 from dateutil import parser as dateutil_parser
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.tools.idempotent import create_thought_once, find_named, find_or_create
 from thebrain_mcp.utils.constants import RelationType, ThoughtKind
 
 _UUID_RE = re.compile(
@@ -91,7 +92,8 @@ async def _resolve_person(
             ],
         })
 
-    # No matches — create new Person
+    # No search match. Search lags new thoughts, so look under home (where
+    # this tool files people) before creating one.
     create_data: dict[str, Any] = {
         "name": person,
         "kind": ThoughtKind.NORMAL,
@@ -101,8 +103,8 @@ async def _resolve_person(
     if person_type_id:
         create_data["typeId"] = person_type_id
 
-    result = await api.create_thought(brain_id, create_data)
-    return result["id"], person, True
+    person_id, was_created = await find_or_create(api, brain_id, create_data, near=home_id)
+    return person_id, person, was_created
 
 
 async def _resolve_day(
@@ -125,43 +127,41 @@ async def _resolve_day(
 
     created = {"year": False, "month": False, "day": False}
 
-    # Try to find the Day thought directly
-    day_thought = await api.get_thought_by_name(brain_id, day_name)
-    if day_thought:
-        return day_thought.id, created
+    # Walk Year → Month → Day under each found parent: a new thought shows in
+    # its parent's graph long before the name index has it (D4). Each level
+    # still falls back to the name index and the change log.
+    year = (await find_named(api, brain_id, year_name, near=home_id)).thoughts
+    month = (
+        await find_named(api, brain_id, month_name_full, near=year[0].id if year else None)
+    ).thoughts
+    day_found = (
+        await find_named(api, brain_id, day_name, near=month[0].id if month else None)
+    ).thoughts
+    if day_found:
+        return day_found[0].id, created
 
-    # Day doesn't exist — find or create month
-    month_thought = await api.get_thought_by_name(brain_id, month_name_full)
-    if not month_thought:
-        # Month doesn't exist — find or create year
-        year_thought = await api.get_thought_by_name(brain_id, year_name)
-        if not year_thought:
-            # Create year under home
-            yr_result = await api.create_thought(brain_id, {
+    if month:
+        month_id = month[0].id
+    else:
+        if year:
+            year_id = year[0].id
+        else:
+            year_id = (await create_thought_once(api, brain_id, {
                 "name": year_name,
                 "kind": ThoughtKind.NORMAL,
                 "sourceThoughtId": home_id,
                 "relation": 1,
-            })
-            year_id = yr_result["id"]
+            }))["id"]
             created["year"] = True
-        else:
-            year_id = year_thought.id
-
-        # Create month under year
-        mo_result = await api.create_thought(brain_id, {
+        month_id = (await create_thought_once(api, brain_id, {
             "name": month_name_full,
             "kind": ThoughtKind.NORMAL,
             "sourceThoughtId": year_id,
             "relation": 1,
-        })
-        month_id = mo_result["id"]
+        }))["id"]
         created["month"] = True
-    else:
-        month_id = month_thought.id
 
-    # Create day under month
-    day_result = await api.create_thought(brain_id, {
+    day_result = await create_thought_once(api, brain_id, {
         "name": day_name,
         "kind": ThoughtKind.NORMAL,
         "sourceThoughtId": month_id,
@@ -240,7 +240,7 @@ async def event_for_person_tool(
     if event_type_id:
         event_data["typeId"] = event_type_id
     try:
-        event_result = await api.create_thought(brain_id, event_data)
+        event_result = await create_thought_once(api, brain_id, event_data)
         event_id = event_result["id"]
     except TheBrainAPIError as e:
         return {"success": False, "error": f"Event creation failed: {e}"}

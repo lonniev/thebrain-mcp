@@ -2,8 +2,19 @@
 
 from typing import Any
 
-from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
-from thebrain_mcp.tools.outcome import CONFIRMED, confirm_gone, confirm_write, has_fields
+from thebrain_mcp.api.client import (
+    TheBrainAPI,
+    TheBrainAPIError,
+    TheBrainPartialWriteError,
+    finish_create,
+)
+from thebrain_mcp.tools.outcome import (
+    CONFIRMED,
+    confirm_gone,
+    confirm_write,
+    has_fields,
+    partial_failure,
+)
 from thebrain_mcp.utils.formatters import (
     get_direction_info,
     get_link_kind_name,
@@ -70,7 +81,7 @@ async def create_link_tool(
             if type_id:
                 updates["typeId"] = type_id
 
-            await api.update_link(brain_id, link_id, updates)
+            await finish_create(api.update_link(brain_id, link_id, updates), "Link", link_id, updates)
             link_data.update(updates)
 
         status = await confirm_write(
@@ -94,6 +105,8 @@ async def create_link_tool(
                 "directionInfo": get_direction_info(direction),
             },
         }
+    except TheBrainPartialWriteError as e:
+        return partial_failure("link", e)
     except TheBrainAPIError as e:
         return {"success": False, "error": str(e)}
 

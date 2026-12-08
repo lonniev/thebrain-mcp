@@ -165,16 +165,19 @@ async def test_a_create_that_never_left_is_sent_again(brain_api, fake_brain: Fak
         {"raises": httpx.ReadTimeout, "commit": True},
     ],
 )
-async def test_a_create_that_may_have_landed_is_never_resent(
+async def test_a_create_that_may_have_landed_is_looked_for_before_any_resend(
     brain_api, fake_brain: FakeBrain, fault: dict
 ):
+    """Landed: it is found and not resent. Not landed (the change log says so):
+    it is sent once more. Either way there is exactly one thought."""
     fake_brain.inject("POST", r"^/thoughts/", **fault)
 
     result = await create_thought_tool(brain_api, BRAIN_ID, "Once only")
 
-    assert result["success"] is False
-    assert len(fake_brain.calls("POST", r"^/thoughts/")) == 1
-    assert len(fake_brain.named("Once only")) == (1 if fault.get("commit") else 0)
+    assert result["success"] is True
+    assert len(fake_brain.named("Once only")) == 1
+    assert len(fake_brain.calls("POST", r"^/thoughts/")) == (1 if fault.get("commit") else 2)
+    assert result.get("deduplicated", False) is bool(fault.get("commit"))
 
 
 async def test_a_create_rate_limited_before_it_ran_is_sent_again(
@@ -195,8 +198,46 @@ async def test_an_append_whose_answer_was_lost_is_not_resent(brain_api, fake_bra
 
     result = await append_to_note_tool(brain_api, BRAIN_ID, tid, "Once.")
 
-    assert result["success"] is False
+    assert result["success"] is True
     assert fake_brain.notes[tid] == "Once."
+    assert len(fake_brain.calls("POST", r"/append$")) == 1
+
+
+async def test_an_append_that_did_not_land_is_sent_again(brain_api, fake_brain: FakeBrain):
+    tid = fake_brain.seed_thought("Noted")
+    fake_brain.notes[tid] = "Before."
+    fake_brain.inject("POST", r"/append$", status=502)
+
+    result = await append_to_note_tool(brain_api, BRAIN_ID, tid, "Once.")
+
+    assert result["success"] is True
+    assert fake_brain.notes[tid] == "Before.Once."
+    assert len(fake_brain.calls("POST", r"/append$")) == 2
+
+
+async def test_an_append_that_cannot_be_checked_is_not_resent(
+    brain_api, fake_brain: FakeBrain, monkeypatch
+):
+    """The note was read before the append, but every read after it fails: whether
+    the append landed is unknown, so it is not sent again."""
+    tid = fake_brain.seed_thought("Noted")
+    fake_brain.inject("POST", r"/append$", status=502)
+    read_note = brain_api.get_note
+    reads = 0
+
+    async def get_note(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise TheBrainUpstreamError("HTTP 503", status=503, method="GET", endpoint="/notes")
+        return await read_note(*args, **kwargs)
+
+    monkeypatch.setattr(brain_api, "get_note", get_note)
+
+    result = await append_to_note_tool(brain_api, BRAIN_ID, tid, "Once.")
+
+    assert result["success"] is False
+    assert len(fake_brain.calls("POST", r"/append$")) == 1
 
 
 async def test_a_link_create_is_resent_and_upserts_one_link(brain_api, fake_brain: FakeBrain):

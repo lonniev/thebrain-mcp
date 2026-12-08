@@ -2,8 +2,9 @@
 scan_orphans — against the fake TheBrain.
 
 Characterization tests — see tests/test_pinned_thought_tools.py for the convention.
-The duplicate-creation quirks (D4) come from resolving "does it exist?" through the
-name index, which TheBrain documents as lagging writes by up to 15 seconds.
+The duplicate creations (D4) came from resolving "does it exist?" through the name
+index, which TheBrain documents as lagging writes by up to 15 seconds; the tests
+that pinned them now pin the fix.
 """
 
 from tests.fakes.fake_brain import BRAIN_ID, FakeBrain
@@ -42,15 +43,16 @@ class TestBrainQueryWrites:
             {"type": "merge_match", "thoughtId": tid, "name": "Meeting Notes"}
         ]
 
-    async def test_quirk_merge_twice_inside_the_index_lag_duplicates(self, fake_brain: FakeBrain):
+    async def test_merge_twice_inside_the_index_lag_matches(self, fake_brain: FakeBrain):
+        """D4 fixed: the change log finds the first MERGE's thought before the index does."""
         fake_brain.index_lag = 15
         async with TheBrainAPI("k", transport=fake_brain.transport) as api:
             first = await bql(api, 'MERGE (p {name: "Idempotent?"}) RETURN p')
             second = await bql(api, 'MERGE (p {name: "Idempotent?"}) RETURN p')
 
         assert first["created"][0]["type"] == "merge_create"
-        assert second["created"][0]["type"] == "merge_create"
-        assert len(fake_brain.named("Idempotent?")) == 2
+        assert second["created"][0]["type"] == "merge_match"
+        assert len(fake_brain.named("Idempotent?")) == 1
 
     async def test_set_type_refusal_is_reported(self, brain_api, fake_brain: FakeBrain):
         """D5 fixed: BQL SET reads a retype back, as update_thought does. The query
@@ -106,19 +108,21 @@ class TestEventForPerson:
         assert result["calendar_created"] == {"year": True, "month": True, "day": True}
         assert result["event_name"] == "2026,December,08, Event with Ada Lovelace, Ada Lovelace"
 
-    async def test_quirk_second_event_inside_the_index_lag_duplicates_person_and_calendar(
+    async def test_second_event_inside_the_index_lag_reuses_person_and_calendar(
         self, fake_brain: FakeBrain
     ):
+        """D4 fixed: the person and each calendar level are found under their parent."""
         fake_brain.seed_thought("Person", kind=2)
         fake_brain.index_lag = 15
         async with TheBrainAPI("k", transport=fake_brain.transport) as api:
             await event_for_person_tool(api, BRAIN_ID, "2026-12-08", "Ada Lovelace")
             again = await event_for_person_tool(api, BRAIN_ID, "2026-12-08", "Ada Lovelace")
 
-        assert again["person_created"] is True
-        assert len(fake_brain.named("Ada Lovelace")) == 2
-        assert len(fake_brain.named("8, December, 2026")) == 2
-        assert len(fake_brain.named("2026")) == 2
+        assert again["person_created"] is False
+        assert again["calendar_created"] == {"year": False, "month": False, "day": False}
+        assert len(fake_brain.named("Ada Lovelace")) == 1
+        assert len(fake_brain.named("8, December, 2026")) == 1
+        assert len(fake_brain.named("2026")) == 1
 
 
 class TestScanOrphans:
@@ -134,9 +138,10 @@ class TestScanOrphans:
         assert lost["label"].startswith("Orphaned: ")
         assert len(fake_brain.named("Orphanage")) == 1
 
-    async def test_quirk_rescan_inside_the_index_lag_makes_a_second_orphanage(
+    async def test_rescan_inside_the_index_lag_reuses_the_orphanage(
         self, fake_brain: FakeBrain
     ):
+        """D4 fixed: the Orphanage is found under home before the index has it."""
         fake_brain.seed_thought("@todo", thought_id=TODO_TAG_ID, kind=4)
         fake_brain.index_lag = 15
         async with TheBrainAPI("k", transport=fake_brain.transport) as api:
@@ -145,4 +150,4 @@ class TestScanOrphans:
             await api.create_thought(BRAIN_ID, {"name": "Lost 2", "kind": 1, "acType": 0})
             await scan_orphans_tool(api, BRAIN_ID, dry_run=False)
 
-        assert len(fake_brain.named("Orphanage")) == 2
+        assert len(fake_brain.named("Orphanage")) == 1

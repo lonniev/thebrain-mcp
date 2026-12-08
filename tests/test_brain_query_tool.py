@@ -73,6 +73,7 @@ def _mock_api():
     api.get_thought_graph = AsyncMock(return_value=_graph(_thought("root", "Root")))
     api.create_thought = AsyncMock(return_value={"id": "new-id"})
     api.create_link = AsyncMock(return_value={"id": "new-link-id"})
+    api.get_link_between = AsyncMock(return_value=None)
     return api
 
 

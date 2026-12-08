@@ -168,7 +168,8 @@ class TestLinks:
 class TestNotes:
     async def test_append_unread_is_accepted_pending(self, brain_api, fake_brain: FakeBrain):
         tid = fake_brain.seed_thought("Noted")
-        _fail_reads(fake_brain)
+        # The read before the append fails too; the append still goes ahead.
+        fake_brain.inject("GET", r"^/notes/", status=503, times=(1 + READ_BACKS) * EVERY_ATTEMPT)
 
         result = await append_to_note_tool(brain_api, BRAIN_ID, tid, "More.")
 

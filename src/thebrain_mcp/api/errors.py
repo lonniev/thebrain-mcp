@@ -52,3 +52,17 @@ class TheBrainTransportError(TheBrainAPIError):
     def __init__(self, message: str, *, maybe_sent: bool) -> None:
         super().__init__(message)
         self.maybe_sent = maybe_sent
+
+
+class TheBrainPartialWriteError(TheBrainAPIError):
+    """A thought or link was created, but a follow-up change to it failed.
+
+    ``created_id`` is the id of what now exists, so callers can report it
+    instead of losing it (and so nobody creates it a second time); ``pending``
+    names the API fields that were not set.
+    """
+
+    def __init__(self, message: str, *, created_id: str, pending: list[str]) -> None:
+        super().__init__(message)
+        self.created_id = created_id
+        self.pending = pending
