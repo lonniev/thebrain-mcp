@@ -33,11 +33,15 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from thebrain_mcp.api.retry import RetryPolicy
+
 BRAIN_ID = "50817ae2-2c99-3cb0-ebb8-b7006d2bdef6"
 HOME_ID = "11111111-1111-4111-8111-111111111111"
 ZERO_GUID = "00000000-0000-0000-0000-000000000000"
 
 AFFINITY_COOKIE = "ARRAffinity=instance-a; Path=/; HttpOnly; Secure; Domain=api.bra.in"
+# Inject a fault this many times to make it outlast the client\'s retries.
+EVERY_ATTEMPT = RetryPolicy().max_attempts
 
 # Modification log codes and entity types (api.bra.in docs).
 CREATED, DELETED, CHANGED_NAME, SET_TYPE = 101, 102, 103, 203
@@ -84,6 +88,7 @@ class FakeBrain:
         self.undeletable_links: set[str] = set()
         self.refuse_retype: set[str] = set()
         self.requests: list[httpx.Request] = []
+        self.slept: list[float] = []
         self._faults: list[_Fault] = []
         self.transport = httpx.MockTransport(self._handle)
         self.seed_thought("Home", thought_id=HOME_ID)
@@ -93,6 +98,11 @@ class FakeBrain:
     def advance(self, seconds: float) -> None:
         """Move the clock so lagging read paths catch up."""
         self.now += seconds
+
+    async def sleep(self, seconds: float) -> None:
+        """Stand-in for ``asyncio.sleep``: waiting moves the fake clock."""
+        self.slept.append(seconds)
+        self.advance(seconds)
 
     def settle(self) -> None:
         """Advance past every lag: all read paths agree with the command store."""

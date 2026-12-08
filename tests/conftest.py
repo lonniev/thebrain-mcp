@@ -4,6 +4,7 @@ import pytest
 
 from tests.fakes.fake_brain import FakeBrain
 from thebrain_mcp.api.client import TheBrainAPI
+from thebrain_mcp.api.retry import RetryPolicy
 
 
 @pytest.fixture
@@ -26,7 +27,11 @@ def fake_brain() -> FakeBrain:
 
 @pytest.fixture
 async def brain_api(fake_brain: FakeBrain):
-    """The real TheBrainAPI client wired to the fake TheBrain."""
-    api = TheBrainAPI("fake-key", transport=fake_brain.transport)
+    """The real TheBrainAPI client wired to the fake TheBrain; retry waits move its clock."""
+    api = TheBrainAPI(
+        "fake-key",
+        transport=fake_brain.transport,
+        retry_policy=RetryPolicy(sleep=fake_brain.sleep),
+    )
     yield api
     await api.close()

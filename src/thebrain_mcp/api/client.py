@@ -2,6 +2,7 @@
 
 import http.cookiejar
 import json
+import logging
 import mimetypes
 import re
 from collections.abc import Callable
@@ -12,6 +13,14 @@ from typing import Any
 
 import httpx
 
+from thebrain_mcp.api.errors import (
+    TheBrainAPIError,
+    TheBrainHTTPError,
+    TheBrainNotFoundError,
+    TheBrainRateLimitedError,
+    TheBrainTransportError,
+    TheBrainUpstreamError,
+)
 from thebrain_mcp.api.models import (
     Attachment,
     Brain,
@@ -23,7 +32,10 @@ from thebrain_mcp.api.models import (
     Thought,
     ThoughtGraph,
 )
+from thebrain_mcp.api.retry import Replay, RetryPolicy, may_have_applied, replay_for
 from thebrain_mcp.utils.constants import MIME_TYPES
+
+logger = logging.getLogger(__name__)
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -48,53 +60,6 @@ def _validate_uuid(value: str, param_name: str) -> str:
 def _field_needs_entity_repair(value: str) -> bool:
     """True if value contains characters TheBrain's create path HTML-escapes."""
     return any(ch in value for ch in _HTML_ENTITY_CHARS)
-
-
-class TheBrainAPIError(Exception):
-    """TheBrain API error.
-
-    Subclasses say what kind of failure it was so callers can branch on type;
-    every subclass keeps the message the flat error always carried.
-    """
-
-
-class TheBrainHTTPError(TheBrainAPIError):
-    """TheBrain answered with an HTTP error status."""
-
-    def __init__(self, message: str, *, status: int, method: str, endpoint: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.method = method
-        self.endpoint = endpoint
-
-
-class TheBrainNotFoundError(TheBrainHTTPError):
-    """HTTP 404: the thought, link, note or attachment is not there."""
-
-
-class TheBrainRateLimitedError(TheBrainHTTPError):
-    """HTTP 429, with the server's Retry-After in seconds when it sent one."""
-
-    def __init__(self, message: str, *, retry_after: float | None, **kwargs: Any) -> None:
-        super().__init__(message, **kwargs)
-        self.retry_after = retry_after
-
-
-class TheBrainUpstreamError(TheBrainHTTPError):
-    """HTTP 5xx: a fault inside TheBrain's hosted API."""
-
-
-class TheBrainTransportError(TheBrainAPIError):
-    """The exchange failed below HTTP: connect, timeout, or a dropped connection.
-
-    ``maybe_sent`` is False only when the failure happened before the request
-    could have left this process (no connection, or no free pool slot), so the
-    server cannot have acted on it. Otherwise it may have been applied.
-    """
-
-    def __init__(self, message: str, *, maybe_sent: bool) -> None:
-        super().__init__(message)
-        self.maybe_sent = maybe_sent
 
 
 # httpx failures raised before any request byte is written.
@@ -171,6 +136,7 @@ class TheBrainAPI:
         api_key: str,
         base_url: str = "https://api.bra.in",
         transport: httpx.AsyncBaseTransport | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         """Initialize TheBrain API client.
 
@@ -179,9 +145,12 @@ class TheBrainAPI:
             base_url: Base URL for TheBrain API
             transport: Optional httpx transport; tests pass the fake TheBrain's
                 MockTransport here. Production uses httpx's default.
+            retry_policy: Bounds on resending failed calls; see
+                :mod:`thebrain_mcp.api.retry`.
         """
         self.api_key = api_key
         self.base_url = base_url
+        self.retry_policy = retry_policy or RetryPolicy()
         self.client = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
@@ -209,15 +178,21 @@ class TheBrainAPI:
         parse: Callable[[httpx.Response], Any],
         *,
         label: str | None = None,
+        replay: Replay = Replay.ALWAYS,
         **request: Any,
     ) -> Any:
-        """Send one request and parse its answer, raising typed TheBrainAPIErrors.
+        """Send a request, resending it as ``self.retry_policy`` and *replay* allow.
+
+        A DELETE that answers 404 after an earlier send may have landed is the
+        thing being already gone, so it returns
+        ``{"success": True, "already_absent": True}``.
 
         Args:
             method: HTTP method
             endpoint: API endpoint
             parse: Turns a successful response into the return value
             label: Endpoint name used in error messages (defaults to endpoint)
+            replay: How safe the request is to send again
             **request: Passed to ``httpx.AsyncClient.request``
 
         Raises:
@@ -225,6 +200,39 @@ class TheBrainAPI:
             TheBrainTransportError: the exchange failed below HTTP
             TheBrainAPIError: anything else, such as an unparseable answer
         """
+        policy = self.retry_policy
+        attempt, waited, earlier_send_may_have_landed = 0, 0.0, False
+        while True:
+            attempt += 1
+            try:
+                return await self._send_once(method, endpoint, parse, label, request)
+            except TheBrainNotFoundError:
+                if method == "DELETE" and earlier_send_may_have_landed:
+                    return {"success": True, "already_absent": True}
+                raise
+            except TheBrainAPIError as e:
+                delay = policy.delay_before_retry(
+                    e, attempt=attempt, replay=replay, waited=waited
+                )
+                if delay is None:
+                    raise
+                earlier_send_may_have_landed |= may_have_applied(e)
+                logger.warning(
+                    "TheBrain %s %s failed (%s); retry %d in %.2fs",
+                    method, label or endpoint, e, attempt, delay,
+                )
+                await policy.sleep(delay)
+                waited += delay
+
+    async def _send_once(
+        self,
+        method: str,
+        endpoint: str,
+        parse: Callable[[httpx.Response], Any],
+        label: str | None,
+        request: dict[str, Any],
+    ) -> Any:
+        """Send one request and parse its answer, raising typed TheBrainAPIErrors."""
         try:
             response = await self.client.request(method=method, url=endpoint, **request)
             response.raise_for_status()
@@ -274,7 +282,13 @@ class TheBrainAPI:
                 return response.text
 
         return await self._send(
-            method, endpoint, parse, json=json_data, files=files, params=params
+            method,
+            endpoint,
+            parse,
+            replay=replay_for(method, endpoint, multipart=files is not None),
+            json=json_data,
+            files=files,
+            params=params,
         )
 
     async def _patch(self, endpoint: str, operations: list[dict[str, Any]]) -> Any:

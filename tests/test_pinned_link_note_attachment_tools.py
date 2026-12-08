@@ -3,7 +3,7 @@
 Characterization tests — see tests/test_pinned_thought_tools.py for the convention.
 """
 
-from tests.fakes.fake_brain import BRAIN_ID, HOME_ID, FakeBrain
+from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from thebrain_mcp.tools.attachments import (
     add_file_attachment_tool,
     add_url_attachment_tool,
@@ -41,7 +41,9 @@ class TestCreateLink:
     ):
         """D1 for links: the link exists, the tool says it failed and drops the id."""
         a, b = fake_brain.seed_thought("A"), fake_brain.seed_thought("B")
-        fake_brain.inject("PATCH", r"^/links/", status=502, body="bad gateway")
+        fake_brain.inject(
+            "PATCH", r"^/links/", status=502, body="bad gateway", times=EVERY_ATTEMPT
+        )
 
         result = await create_link_tool(brain_api, BRAIN_ID, a, b, 3, color="#123456")
 
@@ -102,7 +104,7 @@ class TestDeleteLink:
         a, b = fake_brain.seed_thought("A"), fake_brain.seed_thought("B")
         lid = fake_brain.seed_link(a, b, relation=1)
         fake_brain.undeletable_links.add(lid)
-        fake_brain.inject("GET", r"^/links/", status=500)
+        fake_brain.inject("GET", r"^/links/", status=500, times=EVERY_ATTEMPT)
 
         result = await delete_link_tool(brain_api, BRAIN_ID, lid)
 
