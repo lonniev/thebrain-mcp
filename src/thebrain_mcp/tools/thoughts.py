@@ -9,6 +9,7 @@ from thebrain_mcp.api.client import (
     TheBrainPartialWriteError,
     finish_create,
 )
+from thebrain_mcp.api.recent import INDEX_LAG_SECONDS
 from thebrain_mcp.tools.idempotent import create_thought_once
 from thebrain_mcp.tools.morpher import reparent_confirmed, reparent_thought
 from thebrain_mcp.tools.outcome import (
@@ -21,7 +22,7 @@ from thebrain_mcp.tools.outcome import (
     poll,
 )
 from thebrain_mcp.tools.stats import change_confirmed, since_marker
-from thebrain_mcp.utils.constants import ModificationType
+from thebrain_mcp.utils.constants import ModificationType, SearchResultType
 from thebrain_mcp.utils.formatters import (
     get_access_type_name,
     get_kind_name,
@@ -402,21 +403,35 @@ async def search_thoughts_tool(
         results = await api.search_thoughts(
             brain_id, query_text, max_results, only_search_thought_names
         )
+        rows = [
+            {
+                "thoughtId": result.source_thought.id if result.source_thought else None,
+                "name": result.name or (result.source_thought.name if result.source_thought else None),
+                "matchType": get_search_result_type_name(result.search_result_type),
+                "attachmentId": result.attachment_id,
+                "linkId": result.source_link.id if result.source_link else None,
+                **({"source": "session_overlay"} if result.from_session_overlay else {}),
+            }
+            for result in results
+        ]
+        # A names-only search that finds nothing may just be ahead of the index
+        # for this name; the exact-name lookup is worth one more call.
+        if not rows and only_search_thought_names:
+            exact = await api.get_thought_by_name(brain_id, query_text)
+            if exact is not None:
+                rows.append({
+                    "thoughtId": exact.id,
+                    "name": exact.name,
+                    "matchType": get_search_result_type_name(SearchResultType.THOUGHT),
+                    "attachmentId": None,
+                    "linkId": None,
+                    "source": "name_exact",
+                })
 
-        return {
-            "success": True,
-            "count": len(results),
-            "results": [
-                {
-                    "thoughtId": result.source_thought.id if result.source_thought else None,
-                    "name": result.name or (result.source_thought.name if result.source_thought else None),
-                    "matchType": get_search_result_type_name(result.search_result_type),
-                    "attachmentId": result.attachment_id,
-                    "linkId": result.source_link.id if result.source_link else None,
-                }
-                for result in results
-            ],
-        }
+        found: dict[str, Any] = {"success": True, "count": len(rows), "results": rows}
+        if api.recent.wrote_within(brain_id, INDEX_LAG_SECONDS):
+            found["indexLagSeconds"] = INDEX_LAG_SECONDS
+        return found
     except TheBrainAPIError as e:
         return {"success": False, "error": str(e)}
 

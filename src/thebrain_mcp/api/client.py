@@ -1,5 +1,6 @@
 """TheBrain API client using httpx."""
 
+import html
 import http.cookiejar
 import json
 import logging
@@ -33,8 +34,9 @@ from thebrain_mcp.api.models import (
     Thought,
     ThoughtGraph,
 )
+from thebrain_mcp.api.recent import RecentWrites
 from thebrain_mcp.api.retry import Replay, RetryPolicy, may_have_applied, replay_for
-from thebrain_mcp.utils.constants import MIME_TYPES
+from thebrain_mcp.utils.constants import MIME_TYPES, SearchResultType
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +172,9 @@ class TheBrainAPI:
         self.api_key = api_key
         self.base_url = base_url
         self.retry_policy = retry_policy or RetryPolicy()
+        # This session's recent creates, renames and deletes, merged into
+        # name lookups and search while the index catches up.
+        self.recent = RecentWrites()
         self.client = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
@@ -385,6 +390,7 @@ class TheBrainAPI:
 
         thought_id = data.get("id") if isinstance(data, dict) else None
         if thought_id:
+            self.recent.named(brain_id, thought_id, thought_data["name"])
             repairs = await self.repair_entities(brain_id, thought_id, thought_data)
             # Prefer the caller-supplied (unescaped) fields in the return value
             # so create responses match what get_thought will now return.
@@ -432,13 +438,18 @@ class TheBrainAPI:
             {"op": "replace", "path": f"/{key}", "value": value}
             for key, value in updates.items()
         ]
-        return await self._patch(f"/thoughts/{brain_id}/{thought_id}", patches)
+        answer = await self._patch(f"/thoughts/{brain_id}/{thought_id}", patches)
+        if isinstance(updates.get("name"), str):
+            self.recent.named(brain_id, thought_id, updates["name"])
+        return answer
 
     async def delete_thought(self, brain_id: str, thought_id: str) -> dict[str, bool]:
         """Delete a thought."""
         _validate_uuid(brain_id, "brain_id")
         _validate_uuid(thought_id, "thought_id")
-        return await self._request("DELETE", f"/thoughts/{brain_id}/{thought_id}")
+        answer = await self._request("DELETE", f"/thoughts/{brain_id}/{thought_id}")
+        self.recent.deleted(brain_id, thought_id)
+        return answer
 
     async def get_thought_graph(
         self, brain_id: str, thought_id: str, include_siblings: bool = False
@@ -467,7 +478,63 @@ class TheBrainAPI:
             "onlySearchThoughtNames": str(only_search_thought_names).lower(),
         }
         data = await self._request("GET", f"/search/{brain_id}", params=params)
-        return [SearchResult.model_validate(result) for result in data]
+        results = [SearchResult.model_validate(result) for result in data]
+        return await self._overlay_search(brain_id, query_text, results, max_results)
+
+    async def _overlay_search(
+        self, brain_id: str, query_text: str, results: list[SearchResult], max_results: int
+    ) -> list[SearchResult]:
+        """Merge this session's recent writes into search results (see api.recent).
+
+        Deleted thoughts are dropped, renamed ones carry their new name, and
+        thoughts created or renamed to a name containing the query come first.
+        """
+        kept: list[SearchResult] = []
+        for result in results:
+            thought = result.source_thought
+            entry = self.recent.get(brain_id, thought.id) if thought else None
+            if entry is not None and entry.deleted:
+                continue
+            if thought and entry is not None and entry.name is not None:
+                renamed = thought.model_copy(update={"name": entry.name})
+                result = result.model_copy(update={"source_thought": renamed, "name": entry.name})
+            kept.append(result)
+        shown = {r.source_thought.id for r in kept if r.source_thought}
+        wanted = query_text.casefold()
+        fresh = [
+            SearchResult(
+                name=thought.name,
+                searchResultType=SearchResultType.THOUGHT,
+                sourceThought=thought,
+                from_session_overlay=True,
+            )
+            for thought in await self._recent_thoughts(
+                brain_id,
+                lambda name: wanted in name.casefold(),
+                skip=shown,
+            )
+        ]
+        return (fresh + kept)[:max_results]
+
+    async def _recent_thoughts(
+        self, brain_id: str, matches: Callable[[str], bool], *, skip: set[str]
+    ) -> list[Thought]:
+        """This session's recent thoughts whose name *matches*, read back by id."""
+        found = []
+        for entry in self.recent.live(brain_id):
+            if entry.thought_id in skip or entry.name is None or not matches(entry.name):
+                continue
+            try:
+                thought = await self.get_thought(brain_id, entry.thought_id)
+            except TheBrainNotFoundError:
+                self.recent.forget(brain_id, entry.thought_id)
+                continue
+            except TheBrainAPIError as e:
+                logger.info("Recent thought %s unreadable: %s", entry.thought_id, e)
+                continue
+            if matches(html.unescape(thought.name)):
+                found.append(thought)
+        return found
 
     async def _thoughts_named(self, brain_id: str, name_exact: str) -> list[Thought]:
         """Every thought the nameExact lookup returns; [] when TheBrain answers 404."""
@@ -480,7 +547,7 @@ class TheBrainAPI:
             return [Thought.model_validate(data)]
 
         try:
-            return await self._send(
+            indexed = await self._send(
                 "GET",
                 f"/thoughts/{brain_id}",
                 parse,
@@ -488,7 +555,13 @@ class TheBrainAPI:
                 params={"nameExact": name_exact},
             )
         except TheBrainNotFoundError:
-            return []
+            indexed = []
+        # This session's own recent writes come first: the index lags them.
+        indexed = [t for t in indexed if not self.recent.stale_under(brain_id, t.id, name_exact)]
+        recent = await self._recent_thoughts(
+            brain_id, lambda name: name == name_exact, skip={t.id for t in indexed}
+        )
+        return recent + indexed
 
     async def get_thought_by_name(self, brain_id: str, name_exact: str) -> Thought | None:
         """Get the first thought matching the name exactly.

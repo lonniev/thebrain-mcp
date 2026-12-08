@@ -19,8 +19,10 @@ async def test_reads_by_id_are_never_stale(fake_brain: FakeBrain):
 async def test_graph_and_index_catch_up_independently():
     fake = FakeBrain(graph_lag=0.5, index_lag=15)
     async with TheBrainAPI("k", transport=fake.transport) as api:
-        await api.create_thought(
-            BRAIN_ID, {"name": "Kid", "kind": 1, "acType": 0, "sourceThoughtId": HOME_ID, "relation": 1}
+        # Written around the client, so its session overlay doesn't hide the lag.
+        await api.client.post(
+            f"/thoughts/{BRAIN_ID}",
+            json={"name": "Kid", "kind": 1, "acType": 0, "sourceThoughtId": HOME_ID, "relation": 1},
         )
         fake.advance(1)
         graph = await api.get_thought_graph(BRAIN_ID, HOME_ID)

@@ -6,6 +6,7 @@ import httpx
 
 from tests.fakes.fake_brain import BRAIN_ID, EVERY_ATTEMPT, HOME_ID, FakeBrain
 from tests.test_pinned_composite_tools import bql
+from thebrain_mcp.api.client import TheBrainAPI
 from thebrain_mcp.tools.idempotent import create_thought_once, find_named, find_or_create
 from thebrain_mcp.tools.outcome import POLL_DELAYS
 from thebrain_mcp.tools.thoughts import create_thought_tool
@@ -45,7 +46,10 @@ class TestFindNamed:
         self, brain_api, fake_brain: FakeBrain
     ):
         fake_brain.index_lag = 15
-        made = await brain_api.create_thought(BRAIN_ID, {"name": "Loose", "kind": 1, "acType": 0})
+        async with TheBrainAPI("k", transport=fake_brain.transport) as other_session:
+            made = await other_session.create_thought(
+                BRAIN_ID, {"name": "Loose", "kind": 1, "acType": 0}
+            )
 
         lookup = await find_named(brain_api, BRAIN_ID, "Loose")
 
