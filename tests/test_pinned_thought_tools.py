@@ -191,15 +191,21 @@ class TestSearch:
         }]}
 
     async def test_new_thought_is_invisible_until_the_index_catches_up(self, fake_brain: FakeBrain):
+        """To another session: the writer's own session sees it at once (its overlay)."""
         fake_brain.index_lag = 15
-        async with TheBrainAPI("k", transport=fake_brain.transport) as api:
-            await create_thought_tool(api, BRAIN_ID, "Fresh")
+        async with (
+            TheBrainAPI("k", transport=fake_brain.transport) as writer,
+            TheBrainAPI("k", transport=fake_brain.transport) as reader,
+        ):
+            await create_thought_tool(writer, BRAIN_ID, "Fresh")
 
-            before = await search_thoughts_tool(api, BRAIN_ID, "Fresh")
+            before = await search_thoughts_tool(reader, BRAIN_ID, "Fresh")
+            own = await search_thoughts_tool(writer, BRAIN_ID, "Fresh")
             fake_brain.advance(16)
-            after = await search_thoughts_tool(api, BRAIN_ID, "Fresh")
+            after = await search_thoughts_tool(reader, BRAIN_ID, "Fresh")
 
         assert before["count"] == 0
+        assert own["count"] == 1
         assert after["count"] == 1
 
     async def test_an_empty_body_500_is_retried(self, brain_api, fake_brain: FakeBrain):
@@ -244,12 +250,18 @@ class TestGetThoughtByName:
         assert result["thought"]["id"] == tid
 
     async def test_miss_during_index_lag(self, fake_brain: FakeBrain):
+        """For another session; the writer's own session finds it (its overlay)."""
         fake_brain.index_lag = 15
-        async with TheBrainAPI("k", transport=fake_brain.transport) as api:
-            await create_thought_tool(api, BRAIN_ID, "Just made")
-            result = await get_thought_by_name_tool(api, BRAIN_ID, "Just made")
+        async with (
+            TheBrainAPI("k", transport=fake_brain.transport) as writer,
+            TheBrainAPI("k", transport=fake_brain.transport) as reader,
+        ):
+            await create_thought_tool(writer, BRAIN_ID, "Just made")
+            result = await get_thought_by_name_tool(reader, BRAIN_ID, "Just made")
+            own = await get_thought_by_name_tool(writer, BRAIN_ID, "Just made")
 
         assert result == {"success": False, "error": "No thought found with exact name: Just made"}
+        assert own["success"] is True
 
     async def test_quirk_only_the_first_of_duplicate_names_is_visible(
         self, brain_api, fake_brain: FakeBrain

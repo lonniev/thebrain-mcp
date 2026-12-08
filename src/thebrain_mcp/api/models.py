@@ -92,6 +92,8 @@ class SearchResult(BaseModel):
     brain_id: str | None = Field(None, alias="brainId")
     entity_type: int | None = Field(None, alias="entityType")
     source_type: int | None = Field(None, alias="sourceType")
+    # Added from this session's recent writes, not from TheBrain's index.
+    from_session_overlay: bool = Field(False, exclude=True)
 
 
 class ThoughtGraph(BaseModel):

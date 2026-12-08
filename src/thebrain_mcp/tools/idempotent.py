@@ -26,6 +26,7 @@ from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError, TheBrainNotFoundError
 from thebrain_mcp.api.models import Thought
+from thebrain_mcp.api.recent import same_name
 from thebrain_mcp.api.retry import may_have_applied
 from thebrain_mcp.tools.outcome import poll
 from thebrain_mcp.tools.stats import parse_naive, since_marker
@@ -53,11 +54,6 @@ class Lookup:
 
     thoughts: list[Thought]
     log_read: bool
-
-
-def same_name(stored: str | None, name: str) -> bool:
-    """Whether a stored name is *name*; a create may have HTML-escaped it (#207)."""
-    return stored is not None and html.unescape(stored) == name
 
 
 async def find_named(
@@ -162,6 +158,7 @@ async def create_thought_once(
         if landed:
             thought = lookup.thoughts[0]
             logger.warning("Create of %r failed (%s) but landed as %s", name, e, thought.id)
+            api.recent.named(brain_id, thought.id, name)
             repairs = await api.repair_entities(brain_id, thought.id, thought_data)
             return {"id": thought.id, "name": html.unescape(thought.name), **repairs,
                     "deduplicated": True}
