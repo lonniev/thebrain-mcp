@@ -159,10 +159,14 @@ class FakeBrain:
 
     def seed_thought(self, name: str, *, thought_id: str | None = None, kind: int = 1,
                      type_id: str | None = None, parent_id: str | None = None,
-                     label: str | None = None) -> str:
-        """Add a thought (and optional parent link) visible to every read path."""
+                     label: str | None = None, created: str | None = None) -> str:
+        """Add a thought (and optional parent link) visible to every read path.
+
+        ``created`` overrides its creationDateTime (naive ISO, UTC)."""
         tid = thought_id or str(uuid.uuid4())
         record = self._thought_record(tid, name, kind=kind, type_id=type_id, label=label)
+        if created is not None:
+            record["creationDateTime"] = created
         self._seed(lambda s: s.thoughts.__setitem__(tid, dict(record)))
         if parent_id:
             self.seed_link(parent_id, tid, relation=1)
@@ -251,6 +255,7 @@ class FakeBrain:
         ("GET", r"^/search/(?P<b>[^/]+)$", "_search"),
         ("POST", r"^/links/(?P<b>[^/]+)$", "_create_link"),
         ("GET", r"^/links/(?P<b>[^/]+)/(?P<l>[^/]+)$", "_get_link"),
+        ("GET", r"^/links/(?P<b>[^/]+)/(?P<x>[0-9a-f-]{36})/(?P<y>[0-9a-f-]{36})$", "_get_link_between"),
         ("PATCH", r"^/links/(?P<b>[^/]+)/(?P<l>[^/]+)$", "_patch_link"),
         ("DELETE", r"^/links/(?P<b>[^/]+)/(?P<l>[^/]+)$", "_delete_link"),
         ("GET", r"^/notes/(?P<b>[^/]+)/(?P<t>[^/]+)$", "_get_note"),
@@ -446,6 +451,12 @@ class FakeBrain:
     def _get_link(self, request: httpx.Request, b: str, l: str) -> httpx.Response:  # noqa: E741
         link = self.links.get(l)
         return self._json(link) if link else self._missing()
+
+    def _get_link_between(self, request: httpx.Request, b: str, x: str, y: str) -> httpx.Response:
+        for link in self.links.values():
+            if {link["thoughtIdA"], link["thoughtIdB"]} == {x, y}:
+                return self._json(link)
+        return self._missing()
 
     def _patch_link(self, request: httpx.Request, b: str, l: str) -> httpx.Response:  # noqa: E741
         if l not in self.links:

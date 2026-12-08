@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
-from thebrain_mcp.api.models import Thought
+from thebrain_mcp.api.models import Link, Thought
 from thebrain_mcp.brainquery.ir import (
     MAX_DELETE_BATCH,
     MAX_SET_BATCH,
@@ -32,6 +32,7 @@ from thebrain_mcp.brainquery.ir import (
     WhereXor,
     collect_variables,
 )
+from thebrain_mcp.tools.idempotent import create_thought_once, find_named
 from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, has_fields, poll
 
 logger = logging.getLogger(__name__)
@@ -898,7 +899,7 @@ async def _execute_create(
                 if type_id:
                     thought_data["typeId"] = type_id
 
-                created = await api.create_thought(brain_id, thought_data)
+                created = await create_thought_once(api, brain_id, thought_data)
                 thought_id = created.get("id")
                 result.created.append({
                     "type": "thought",
@@ -956,7 +957,7 @@ async def _execute_create(
             if type_id:
                 thought_data["typeId"] = type_id
 
-            created = await api.create_thought(brain_id, thought_data)
+            created = await create_thought_once(api, brain_id, thought_data)
             thought_id = created.get("id")
             result.created.append({
                 "type": "thought",
@@ -1053,6 +1054,30 @@ async def _execute_set(
                 result.created.append({**entry, "name": thought.name, "updates": updates})
 
 
+# The relation read from the other end: A is B's child exactly when B is A's parent.
+_INVERSE_RELATION = {1: 2, 2: 1, 3: 3, 4: 4}
+
+
+def _links_as(link: Link, source_id: str, relation: int) -> bool:
+    """Whether *link* relates its *source_id* end to the other as *relation*."""
+    if link.thought_id_a == source_id:
+        return link.relation == relation
+    return link.relation == _INVERSE_RELATION.get(relation)
+
+
+def _merge_anchor(
+    query: BrainQuery, variable: str, resolved: dict[str, list[Thought]]
+) -> tuple[str | None, int]:
+    """A resolved thought the MERGE pattern links *variable* to, and how *variable* relates to it."""
+    for rel in query.relationships:
+        relation = _RELATION_MAP.get(rel.rel_types[0], 1)
+        if rel.target == variable and resolved.get(rel.source):
+            return resolved[rel.source][0].id, relation
+        if rel.source == variable and resolved.get(rel.target):
+            return resolved[rel.target][0].id, _INVERSE_RELATION[relation]
+    return None, 1
+
+
 async def _execute_merge(
     api: TheBrainAPI,
     brain_id: str,
@@ -1082,8 +1107,12 @@ async def _execute_merge(
                 f"Use MERGE (n {{name: \"value\"}})."
             )
 
-        # Try to find existing thought
-        existing = await _resolve_exact(api, brain_id, name)
+        # Look for it under a thought it links to first: a new thought shows in
+        # the graph within about 0.5 s but in the name index only after up to 15 s.
+        near, relation = _merge_anchor(query, node.variable, resolved)
+        existing = (
+            await find_named(api, brain_id, name, near=near, relation=relation)
+        ).thoughts
 
         # Filter by type if specified
         if existing and node.label:
@@ -1123,7 +1152,7 @@ async def _execute_merge(
             if type_id:
                 thought_data["typeId"] = type_id
 
-            created = await api.create_thought(brain_id, thought_data)
+            created = await create_thought_once(api, brain_id, thought_data)
             thought_id = created.get("id")
             new_thought = Thought.model_validate({
                 "id": thought_id,
@@ -1159,17 +1188,16 @@ async def _execute_merge(
         src = source_thoughts[0]
         tgt = target_thoughts[0]
 
-        # Check if link already exists
+        # Check if link already exists, by pair from the command store (the
+        # graph lags)
+        relation = _RELATION_MAP.get(rel.rel_types[0], 1)
         try:
-            attr = _GRAPH_RELATION_ATTR.get(rel.rel_types[0])
-            graph = await api.get_thought_graph(brain_id, src.id)
-            existing_targets = getattr(graph, attr, None) or []
-            link_exists = any(t.id == tgt.id for t in existing_targets)
+            link = await api.get_link_between(brain_id, src.id, tgt.id)
+            link_exists = link is not None and _links_as(link, src.id, relation)
         except TheBrainAPIError:
             link_exists = False
 
         if not link_exists:
-            relation = _RELATION_MAP.get(rel.rel_types[0], 1)
             link_data = {
                 "thoughtIdA": src.id,
                 "thoughtIdB": tgt.id,

@@ -5,6 +5,7 @@ from datetime import date
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.tools.idempotent import find_or_create
 from thebrain_mcp.utils.constants import (
     ModificationType,
     SourceType,
@@ -223,21 +224,25 @@ async def _find_or_create_orphanage(
     home_thought_id: str,
     orphanage_name: str,
 ) -> str:
-    """Find an existing Orphanage thought or create one under the home thought."""
-    # Try to find existing
-    existing = await api.get_thought_by_name(brain_id, orphanage_name)
-    if existing:
-        return existing.id
+    """Find an existing Orphanage thought or create one under the home thought.
 
-    # Create as child of home thought with Collection type
-    result = await api.create_thought(brain_id, {
-        "name": orphanage_name,
-        "kind": ThoughtKind.NORMAL,
-        "typeId": COLLECTION_TYPE_ID,
-        "sourceThoughtId": home_thought_id,
-        "relation": 1,
-    })
-    orphanage_id = result["id"]
+    It is looked for under home first: a fresh Orphanage shows there long
+    before the name index has it (D4).
+    """
+    orphanage_id, created = await find_or_create(
+        api,
+        brain_id,
+        {
+            "name": orphanage_name,
+            "kind": ThoughtKind.NORMAL,
+            "typeId": COLLECTION_TYPE_ID,
+            "sourceThoughtId": home_thought_id,
+            "relation": 1,
+        },
+        near=home_thought_id,
+    )
+    if not created:
+        return orphanage_id
 
     # Add explanatory note
     await api.create_or_update_note(

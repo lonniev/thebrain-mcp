@@ -3,7 +3,13 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
+from thebrain_mcp.api.client import (
+    TheBrainAPI,
+    TheBrainAPIError,
+    TheBrainPartialWriteError,
+    finish_create,
+)
+from thebrain_mcp.tools.idempotent import create_thought_once
 from thebrain_mcp.tools.morpher import reparent_confirmed, reparent_thought
 from thebrain_mcp.tools.outcome import (
     ACCEPTED_PENDING,
@@ -11,6 +17,7 @@ from thebrain_mcp.tools.outcome import (
     confirm_gone,
     confirm_write,
     has_fields,
+    partial_failure,
     poll,
 )
 from thebrain_mcp.tools.stats import change_confirmed, since_marker
@@ -72,8 +79,8 @@ async def create_thought_tool(
             thought_data["sourceThoughtId"] = source_thought_id
             thought_data["relation"] = relation or 1  # Default to Child
 
-        # Create the thought
-        result = await api.create_thought(brain_id, thought_data)
+        # Create the thought; a create whose answer was lost is not sent twice
+        result = await create_thought_once(api, brain_id, thought_data)
         thought_id = result.get("id")
 
         if not thought_id:
@@ -87,7 +94,9 @@ async def create_thought_tool(
             if background_color:
                 updates["backgroundColor"] = background_color
 
-            await api.update_thought(brain_id, thought_id, updates)
+            await finish_create(
+                api.update_thought(brain_id, thought_id, updates), "Thought", thought_id, updates
+            )
             thought_data.update(updates)
         thought_data.pop("sourceThoughtId", None)
         thought_data.pop("relation", None)
@@ -98,7 +107,7 @@ async def create_thought_tool(
             lambda t: has_fields(t, thought_data),
         )
 
-        return {
+        created: dict[str, Any] = {
             "success": True,
             "status": status,
             "thought": {
@@ -115,6 +124,11 @@ async def create_thought_tool(
                 "acTypeName": get_access_type_name(ac_type),
             },
         }
+        if result.get("deduplicated"):
+            created["deduplicated"] = True
+        return created
+    except TheBrainPartialWriteError as e:
+        return partial_failure("thought", e)
     except TheBrainAPIError as e:
         return {"success": False, "error": str(e)}
 

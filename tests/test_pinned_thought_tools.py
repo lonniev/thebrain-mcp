@@ -59,19 +59,26 @@ class TestCreateThought:
 
         assert fake_brain.thoughts[result["thought"]["id"]]["name"] == "Growth & Adoption"
 
-    async def test_quirk_failed_follow_up_patch_loses_the_created_id(
+    async def test_failed_follow_up_patch_keeps_the_created_id(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """D1: the POST landed, the colour PATCH kept failing, and the tool reports a
-        plain failure with no id — so a caller that retries creates a duplicate."""
+        """D1 fixed: the POST landed and the colour PATCH kept failing; the failure
+        carries the new id and says not to create it again."""
         fake_brain.inject("PATCH", r"^/thoughts/", status=503, body="busy", times=EVERY_ATTEMPT)
 
         result = await create_thought_tool(
             brain_api, BRAIN_ID, "Orphaned by error", background_color="#00ff00"
         )
 
-        assert result == {"success": False, "error": "HTTP 503: busy"}
-        assert len(fake_brain.named("Orphaned by error")) == 1
+        (created,) = fake_brain.named("Orphaned by error")
+        assert result == {
+            "success": False,
+            "error": f"Thought {created['id']} was created, but setting its backgroundColor "
+                     "failed: HTTP 503: busy. It exists: do not create it again; update it "
+                     "by id instead.",
+            "thought": {"id": created["id"]},
+            "pending": ["backgroundColor"],
+        }
 
     async def test_a_transient_follow_up_patch_failure_is_retried(
         self, brain_api, fake_brain: FakeBrain
@@ -85,17 +92,19 @@ class TestCreateThought:
         assert result["success"] is True
         assert fake_brain.thoughts[result["thought"]["id"]]["backgroundColor"] == "#00ff00"
 
-    async def test_quirk_timeout_after_commit_reports_failure(
+    async def test_timeout_after_commit_finds_the_landed_thought(
         self, brain_api, fake_brain: FakeBrain
     ):
-        """The write landed but the answer was lost: the caller cannot tell. The
-        create is deliberately NOT resent, since it may have landed."""
+        """The write landed but the answer was lost. The create is NOT resent; the
+        landed thought is found and returned."""
         fake_brain.inject("POST", r"^/thoughts/", raises=httpx.ReadTimeout, commit=True)
 
         result = await create_thought_tool(brain_api, BRAIN_ID, "Landed anyway")
 
-        assert result == {"success": False, "error": "Request failed: simulated transport fault"}
-        assert len(fake_brain.named("Landed anyway")) == 1
+        (landed,) = fake_brain.named("Landed anyway")
+        assert result["success"] is True
+        assert result["deduplicated"] is True
+        assert result["thought"]["id"] == landed["id"]
         assert len(fake_brain.calls("POST", r"^/thoughts/")) == 1
 
 

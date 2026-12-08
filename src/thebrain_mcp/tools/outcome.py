@@ -21,7 +21,12 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError, TheBrainNotFoundError
+from thebrain_mcp.api.client import (
+    TheBrainAPI,
+    TheBrainAPIError,
+    TheBrainNotFoundError,
+    TheBrainPartialWriteError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +86,16 @@ async def confirm_gone(api: TheBrainAPI, read: Callable[[], Awaitable[Any]]) -> 
         return False
 
     return await confirm_write(api, missing, bool)
+
+
+def partial_failure(key: str, error: TheBrainPartialWriteError) -> dict[str, Any]:
+    """The tool result for a create that landed but was not finished."""
+    return {
+        "success": False,
+        "error": f"{error}. It exists: do not create it again; update it by id instead.",
+        key: {"id": error.created_id},
+        "pending": error.pending,
+    }
 
 
 def has_fields(record: BaseModel, expected: dict[str, Any]) -> bool:

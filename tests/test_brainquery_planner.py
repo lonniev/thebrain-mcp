@@ -6,7 +6,7 @@ import pytest
 
 from tests.fakes.mock_thoughts import reads_back_updates
 from thebrain_mcp.api.client import TheBrainAPIError
-from thebrain_mcp.api.models import SearchResult, Thought, ThoughtGraph
+from thebrain_mcp.api.models import Link, SearchResult, Thought, ThoughtGraph
 from thebrain_mcp.brainquery import execute, parse
 
 # ---------------------------------------------------------------------------
@@ -22,6 +22,13 @@ def _thought(id: str, name: str, type_id: str | None = None, brain_id: str = "br
         "kind": 1,
         "acType": 0,
         "typeId": type_id,
+    })
+
+
+def _link(a: str, b: str, relation: int) -> Link:
+    return Link.model_validate({
+        "id": "link-id", "brainId": "brain", "thoughtIdA": a, "thoughtIdB": b,
+        "relation": relation,
     })
 
 
@@ -70,6 +77,7 @@ def _mock_api():
     api.get_thought_graph = AsyncMock(return_value=_graph(_thought("root", "Root")))
     api.create_thought = AsyncMock(return_value={"id": "new-id"})
     api.create_link = AsyncMock(return_value={"id": "new-link-id"})
+    api.get_link_between = AsyncMock(return_value=None)
     return api
 
 
@@ -1607,9 +1615,7 @@ class TestMergeExecution:
                 return bob
             return None
         api.get_thought_by_name = AsyncMock(side_effect=name_lookup)
-        api.get_thought_graph = AsyncMock(
-            return_value=_graph(alice, jumps=[bob])
-        )
+        api.get_link_between = AsyncMock(return_value=_link("b1", "a1", 3))
 
         q = parse(
             'MATCH (a {name: "Alice"}), (b {name: "Bob"}) '
@@ -1618,8 +1624,41 @@ class TestMergeExecution:
         result = await execute(api, "brain", q)
 
         assert result.success is True
+        api.get_link_between.assert_called_once_with("brain", "a1", "b1")
         api.create_link.assert_not_called()
         assert any(c["type"] == "merge_match_link" for c in result.created)
+
+    @pytest.mark.asyncio
+    async def test_merge_child_matches_a_parent_link_stored_from_the_other_end(self) -> None:
+        """Bob is Alice's child whether TheBrain stores Alice-CHILD->Bob or Bob-PARENT->Alice."""
+        api = _mock_api()
+        alice, bob = _thought("a1", "Alice"), _thought("b1", "Bob")
+        api.get_thought_by_name = AsyncMock(
+            side_effect=lambda brain_id, name: {"Alice": alice, "Bob": bob}.get(name)
+        )
+        api.get_link_between = AsyncMock(return_value=_link("b1", "a1", 2))
+
+        q = parse('MATCH (a {name: "Alice"}), (b {name: "Bob"}) MERGE (a)-[:CHILD]->(b)')
+        result = await execute(api, "brain", q)
+
+        api.create_link.assert_not_called()
+        assert any(c["type"] == "merge_match_link" for c in result.created)
+
+    @pytest.mark.asyncio
+    async def test_merge_child_does_not_match_a_jump_link(self) -> None:
+        api = _mock_api()
+        alice, bob = _thought("a1", "Alice"), _thought("b1", "Bob")
+        api.get_thought_by_name = AsyncMock(
+            side_effect=lambda brain_id, name: {"Alice": alice, "Bob": bob}.get(name)
+        )
+        api.get_link_between = AsyncMock(return_value=_link("a1", "b1", 3))
+
+        q = parse('MATCH (a {name: "Alice"}), (b {name: "Bob"}) MERGE (a)-[:CHILD]->(b)')
+        await execute(api, "brain", q)
+
+        api.create_link.assert_called_once_with(
+            "brain", {"thoughtIdA": "a1", "thoughtIdB": "b1", "relation": 1}
+        )
 
     @pytest.mark.asyncio
     async def test_merge_relationship_new(self) -> None:

@@ -5,7 +5,7 @@ import json
 import logging
 import mimetypes
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -17,6 +17,7 @@ from thebrain_mcp.api.errors import (
     TheBrainAPIError,
     TheBrainHTTPError,
     TheBrainNotFoundError,
+    TheBrainPartialWriteError,
     TheBrainRateLimitedError,
     TheBrainTransportError,
     TheBrainUpstreamError,
@@ -45,6 +46,24 @@ _UUID_RE = re.compile(
 # Characters TheBrain's POST /thoughts path HTML-entity-encodes in name/label.
 # PATCH does not encode them — see issue #207 and docs/upstream-limitations.md.
 _HTML_ENTITY_CHARS = frozenset("&<>\"'")
+
+
+async def finish_create(
+    write: Awaitable[Any], what: str, created_id: str, fields: dict[str, Any]
+) -> None:
+    """Await the PATCH that finishes a create; if it fails, keep the new id (D1).
+
+    Raises:
+        TheBrainPartialWriteError: the PATCH failed; *created_id* exists.
+    """
+    try:
+        await write
+    except TheBrainAPIError as e:
+        raise TheBrainPartialWriteError(
+            f"{what} {created_id} was created, but setting its {', '.join(fields)} failed: {e}",
+            created_id=created_id,
+            pending=list(fields),
+        ) from e
 
 
 def _validate_uuid(value: str, param_name: str) -> str:
@@ -366,19 +385,35 @@ class TheBrainAPI:
 
         thought_id = data.get("id") if isinstance(data, dict) else None
         if thought_id:
-            repairs: dict[str, Any] = {}
-            for key in ("name", "label"):
-                value = thought_data.get(key)
-                if isinstance(value, str) and _field_needs_entity_repair(value):
-                    repairs[key] = value
-            if repairs:
-                await self.update_thought(brain_id, thought_id, repairs)
-                # Prefer the caller-supplied (unescaped) fields in the return value
-                # so create responses match what get_thought will now return.
-                if isinstance(data, dict):
-                    data = {**data, **repairs}
+            repairs = await self.repair_entities(brain_id, thought_id, thought_data)
+            # Prefer the caller-supplied (unescaped) fields in the return value
+            # so create responses match what get_thought will now return.
+            data = {**data, **repairs}
 
         return data
+
+    async def repair_entities(
+        self, brain_id: str, thought_id: str, thought_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Re-PATCH the name and label a create HTML-escaped (issue #207).
+
+        Returns:
+            The fields re-PATCHed (empty when nothing needed it).
+
+        Raises:
+            TheBrainPartialWriteError: the PATCH failed; the thought exists.
+        """
+        repairs: dict[str, Any] = {
+            key: value
+            for key in ("name", "label")
+            if isinstance(value := thought_data.get(key), str)
+            and _field_needs_entity_repair(value)
+        }
+        if repairs:
+            await finish_create(
+                self.update_thought(brain_id, thought_id, repairs), "Thought", thought_id, repairs
+            )
+        return repairs
 
     async def get_thought(self, brain_id: str, thought_id: str) -> Thought:
         """Get thought details."""
@@ -501,6 +536,17 @@ class TheBrainAPI:
         _validate_uuid(brain_id, "brain_id")
         _validate_uuid(link_id, "link_id")
         data = await self._request("GET", f"/links/{brain_id}/{link_id}")
+        return Link.model_validate(data)
+
+    async def get_link_between(self, brain_id: str, thought_id_a: str, thought_id_b: str) -> Link | None:
+        """The link between two thoughts, read from the command store; None if there is none."""
+        _validate_uuid(brain_id, "brain_id")
+        _validate_uuid(thought_id_a, "thought_id_a")
+        _validate_uuid(thought_id_b, "thought_id_b")
+        try:
+            data = await self._request("GET", f"/links/{brain_id}/{thought_id_a}/{thought_id_b}")
+        except TheBrainNotFoundError:
+            return None
         return Link.model_validate(data)
 
     async def update_link(
