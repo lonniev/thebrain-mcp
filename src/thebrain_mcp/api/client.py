@@ -79,12 +79,19 @@ def _format_http_error(method: str, endpoint: str, exc: httpx.HTTPStatusError) -
 class TheBrainAPI:
     """TheBrain API client."""
 
-    def __init__(self, api_key: str, base_url: str = "https://api.bra.in") -> None:
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.bra.in",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         """Initialize TheBrain API client.
 
         Args:
             api_key: TheBrain API key
             base_url: Base URL for TheBrain API
+            transport: Optional httpx transport; tests pass the fake TheBrain's
+                MockTransport here. Production uses httpx's default.
         """
         self.api_key = api_key
         self.base_url = base_url
@@ -92,6 +99,7 @@ class TheBrainAPI:
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=30.0,
+            transport=transport,
         )
 
     async def close(self) -> None:
