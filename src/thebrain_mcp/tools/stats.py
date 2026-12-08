@@ -2,9 +2,10 @@
 
 The ``/brains/{id}/modifications`` change-log is the API's authoritative,
 *uncached* record of every operation (CREATED / DELETED / SET_TYPE / MOVED_LINK,
-…). Unlike ``get_thought_graph`` and ``search`` — which are served through the
-vendor's Azure response cache and lag updates/deletes by hours-to-days — the
-change-log reflects writes promptly. That makes it the right basis for both
+…). Unlike ``get_thought_graph`` and ``search`` — projections that trail writes
+(measured 2026-12-08: the graph by 0.3-0.5 s, the name index by up to 8 s) — the
+change-log is uncached and shows each write with its old and new values (about
+1-2.5 s after it). That makes it the right basis for both
 read-after-write **confirmation** and recent-activity **discovery**.
 """
 
@@ -78,8 +79,8 @@ async def change_confirmed(
 ) -> dict[str, Any]:
     """Confirm a mutation actually landed by finding it in the change-log.
 
-    The cached graph endpoint lags updates/deletes, so read-after-write against
-    it is unreliable. This scans ``/modifications`` (uncached) for an entry that
+    The graph endpoint trails writes, so read-after-write against it is
+    unreliable. This scans ``/modifications`` (uncached) for an entry that
     (a) occurred at/after ``since``, (b) has a ``mod_type`` in ``mod_types``, and
     (c) references ``source_id`` — either as the entry's own ``source_id`` or, when
     ``match_link_endpoints`` is set (for link ops like MOVED_LINK), as one of the

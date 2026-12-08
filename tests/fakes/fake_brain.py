@@ -208,7 +208,7 @@ class FakeBrain:
         return {
             "id": lid, "brainId": BRAIN_ID, "thoughtIdA": a, "thoughtIdB": b,
             "relation": relation, "name": name, "color": None, "thickness": None,
-            "direction": 0, "meaning": 1, "kind": 1, "typeId": None,
+            "direction": -1, "meaning": 1, "kind": 1, "typeId": None,
             "creationDateTime": self._stamp(), "modificationDateTime": self._stamp(),
         }
 

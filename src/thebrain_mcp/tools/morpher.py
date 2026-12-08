@@ -314,7 +314,7 @@ async def morpher_tool(
         result["status"] = CONFIRMED if confirmed else ACCEPTED_PENDING
 
     # Optional: prove the link/type surgery against the authoritative change-log
-    # (the cached graph would hide these ops for hours-to-days).
+    # (the graph trails them, and the change-log records old and new values).
     if confirm and since is not None:
         confirmation: dict[str, Any] = {}
         if new_parent_id:

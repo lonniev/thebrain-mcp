@@ -5,26 +5,32 @@ must read and write. They are **vendor-side** — not bugs in this MCP — and a
 TheBrain's own tracker. This note records what they are, how we verified them, and the
 stance our tools take so we don't re-litigate them.
 
-## 1. The graph endpoint is a cached projection, stale for recent writes
+## 1. The graph endpoint is a projection that trails writes by under a second
 
-`GET /thoughts/{brainId}/{thoughtId}/graph` is fronted by an Azure App Service response
-cache. It reflects **creates** but lags **updates and deletes by hours-to-days** — it will
-return renamed/retyped thoughts with their old values, and even serve thoughts that have
-already been deleted.
+`GET /thoughts/{brainId}/{thoughtId}/graph` reads a projection of the command store, not
+the store itself. **Measured 2026-12-08 (§5): it showed creates, renames, deletes, links and
+unlinks within about 0.3–0.5 s, on API v1 and v2 alike.**
+
+It used to be much worse. On 2026-07-18 the graph endpoint was seen returning renamed or
+deleted thoughts with their old values long after `GET /thoughts/{id}` (the command store)
+had the new state or a 404 ("hours-to-days"). The 2026-12-08 measurement did not reproduce
+that, so the §1 rule below no longer rests on a long lag. It rests on the fact that a read
+by id is as cheap, and is the store itself. Two things the measurement does **not** cover:
+a large brain, and a brain the desktop app syncs (see "Do not create throwaway test nodes"
+below). The July behaviour may still apply there.
 
 - Upstream: [TheBrainTech/thebrain-api-quickstart-python#2](https://github.com/TheBrainTech/thebrain-api-quickstart-python/issues/2)
-- Verified live 2026-07-18: after `PATCH name`/`typeId` and `DELETE`, `GET /thoughts/{id}`
-  (command store) returned the correct new state / 404, while the graph endpoint still
-  returned the deleted thought under its pre-rename name — on a parent-graph URL not
-  previously requested that session.
+- Seen live 2026-07-18: after `PATCH name`/`typeId` and `DELETE`, `GET /thoughts/{id}`
+  returned the correct new state / 404, while the graph endpoint still returned the deleted
+  thought under its pre-rename name.
 
 ### Authoritative vs cached — the read-after-write rule
 
 | Purpose | Use | Why |
 |---|---|---|
 | Verify a mutation you just made | `get_thought` (by ID), the write tool's own response, or `get_modifications` | Command store / change-log — fresh, authoritative |
-| Confirm a delete or a type/link change | `get_modifications` (change-log) | The only place these land visibly; the graph hides them |
-| Fast traversal / find older IDs / established structure | `get_thought_graph(_paginated)` | Convenient, but cached — **never** trust for recent writes |
+| Confirm a delete or a type/link change | `get_modifications` (change-log) | Logs them with old and new values; the graph is the slowest to show them |
+| Fast traversal / find older IDs / established structure | `get_thought_graph(_paginated)` | Convenient; trails writes by under a second (§5), so don't read it back to confirm a write |
 
 **Rule:** never confirm a write by reading `get_thought_graph`. Confirm by ID with
 `get_thought`, or via the change-log `get_modifications`. (`morph_thought`'s retype
@@ -40,7 +46,7 @@ to the desktop "sync" and reflects writes promptly, so we use it two ways:
 - **Write-confirmation** — the `change_confirmed()` helper (`tools/stats.py`) scans it for the
   op just made; `delete_thought`, `morph_thought`, and `update_thought` accept `confirm=True`
   to attach a `confirmation` block. It's *stronger* than `get_thought`-by-ID for **deletes**
-  (logged with the old name vs. a bare 404) and **type/link** changes the cached graph hides.
+  (logged with the old name vs. a bare 404) and **type/link** changes the graph is slow to show.
 - **Activity / peer-work discovery** — `get_modifications` (with `source_id` / `source_type` /
   `mod_types` filters) answers "what changed since T," so an agent can pick up peer work.
 
@@ -50,7 +56,16 @@ all agents share the operator's key. Peer discovery is therefore by **time + con
 author. True per-agent attribution would require *us* to stamp the acting agent's npub into a
 label / note / link-name convention on every write (deferred — see below).
 
-## 2. The search / name index is incomplete on large brains
+## 2. The search / name index trails writes by seconds, and is incomplete on large brains
+
+**Measured 2026-12-08 (§5), on a 10-thought brain:** `nameExact` and names-only search showed
+a create after a median of 2.7–5.2 s (max 5.9 s) and a rename after a median of 5.9–7.3 s
+(max 8.3 s), always within the vendor's documented 15 s. A delete left the old name findable
+for under a second to about two seconds. Nothing was missed. The rename's old name vanished
+from `nameExact` within 1 s. So **expect a new or renamed name to be invisible to name
+lookup and search for up to about 10 s** (the server's 15 s `INDEX_LAG_SECONDS` still covers it).
+
+The larger problem below was not tested, because the measured brain is tiny:
 
 `GET /search/{brainId}` and the `nameExact` parameter return empty/404 for the majority of
 thoughts in a large brain, even though those thoughts are reachable by ID and by graph
@@ -97,17 +112,98 @@ create. All create callers (the `create_thought` tool and BrainQuery CREATE/MERG
 go through this client method, so the repair is shared. Clean names incur no
 extra request.
 
-## 5. Re-measuring the lags (scratch brains only)
+## 5. Measured lags (2026-12-08)
 
-TheBrain's API docs (fetched 2026-12-08) now say the graph lags writes by about 0.5 s and the
-search/name index by up to 15 s. That is much shorter than the hours-to-days graph lag
-measured here on 2026-07-18 (§1). Until the lags are re-measured, the warnings above stand. The
-tools are built to hold either way: writes are verified by id, find-or-create looks in the
-change log, and the session overlay covers this server's own writes.
+`scripts/probe_consistency.py` was run on 2026-12-08 against "MCP Credential Vault" (10
+thoughts), once on API v1 and once on API v2, 3 rounds each. Each round creates, renames,
+links and deletes probe thoughts (named `zz-lag-probe-…`), then polls from a second client
+(one with no session overlay) until each read path shows each change. Everything it made
+was deleted, and the brain's own thoughts, links, notes and attachments were checked
+unchanged afterwards. Seconds until the read path shows the write (3 samples per cell;
+polls were 0.5 s apart, so anything under about 0.5 s means "seen on the first check", and
+larger values are good to about ±0.5 s):
 
-`scripts/probe_consistency.py` measures it. It creates, renames, links and deletes thoughts,
-then polls from a second client (one with no session overlay) until each read path shows
-each change:
+**API v1**
+
+| write | read path | n | missed | min s | median s | max s |
+|---|---|---|---|---|---|---|
+| create | by_id | 3 | 0 | 0.13 | 0.13 | 0.14 |
+| create | graph | 3 | 0 | 0.27 | 0.27 | 0.31 |
+| create | name_exact | 3 | 0 | 2.83 | 5.16 | 5.89 |
+| create | search | 3 | 0 | 3.34 | 5.45 | 6.29 |
+| create | change_log | 3 | 0 | 0.87 | 0.90 | 1.06 |
+| rename | by_id | 3 | 0 | 0.13 | 0.13 | 0.14 |
+| rename | graph | 3 | 0 | 0.26 | 0.27 | 0.30 |
+| rename | name_exact | 3 | 0 | 4.28 | 5.94 | 6.13 |
+| rename | name_exact_old_gone | 3 | 0 | 0.57 | 0.57 | 0.60 |
+| rename | search | 3 | 0 | 4.71 | 6.29 | 6.71 |
+| rename | change_log | 3 | 0 | 1.06 | 1.17 | 1.20 |
+| link | by_id | 3 | 0 | 0.13 | 0.13 | 0.13 |
+| link | by_pair | 3 | 0 | 0.25 | 0.26 | 0.26 |
+| link | graph | 3 | 0 | 0.40 | 0.41 | 0.42 |
+| unlink | by_id | 3 | 0 | 0.13 | 0.13 | 0.14 |
+| unlink | graph | 3 | 0 | 0.28 | 0.28 | 0.30 |
+| delete | by_id | 3 | 0 | 0.13 | 0.13 | 0.14 |
+| delete | graph | 3 | 0 | 0.27 | 0.28 | 0.28 |
+| delete | name_exact | 3 | 0 | 0.45 | 0.49 | 0.51 |
+| delete | search | 3 | 0 | 0.79 | 0.93 | 1.08 |
+| delete | change_log | 3 | 0 | 0.93 | 1.06 | 1.21 |
+
+**API v2**
+
+| write | read path | n | missed | min s | median s | max s |
+|---|---|---|---|---|---|---|
+| create | by_id | 3 | 0 | 0.14 | 0.15 | 0.18 |
+| create | graph | 3 | 0 | 0.30 | 0.31 | 0.33 |
+| create | name_exact | 3 | 0 | 1.91 | 2.68 | 2.87 |
+| create | search | 3 | 0 | 2.22 | 3.07 | 4.40 |
+| create | change_log | 3 | 0 | 1.07 | 1.24 | 2.19 |
+| rename | by_id | 3 | 0 | 0.14 | 0.14 | 0.15 |
+| rename | graph | 3 | 0 | 0.28 | 0.29 | 0.30 |
+| rename | name_exact | 3 | 0 | 5.62 | 6.47 | 6.81 |
+| rename | name_exact_old_gone | 3 | 0 | 0.58 | 0.72 | 0.91 |
+| rename | search | 3 | 0 | 4.97 | 7.27 | 8.31 |
+| rename | change_log | 3 | 0 | 1.04 | 2.29 | 2.51 |
+| link | by_id | 3 | 0 | 0.14 | 0.14 | 0.15 |
+| link | by_pair | 3 | 0 | 0.28 | 0.28 | 0.28 |
+| link | graph | 3 | 0 | 0.43 | 0.44 | 0.44 |
+| unlink | by_id | 3 | 0 | 0.14 | 0.14 | 0.16 |
+| unlink | graph | 3 | 0 | 0.29 | 0.31 | 0.31 |
+| delete | by_id | 3 | 0 | 0.14 | 0.16 | 0.17 |
+| delete | graph | 3 | 0 | 0.30 | 0.34 | 0.35 |
+| delete | name_exact | 3 | 0 | 0.47 | 0.64 | 0.69 |
+| delete | search | 3 | 0 | 0.80 | 1.51 | 2.26 |
+| delete | change_log | 3 | 0 | 0.97 | 1.66 | 2.40 |
+
+What it says:
+
+- **By id (the command store): about 0.13 s, which is just the request.** It is always
+  current, for creates, renames, links, unlinks and deletes. This is what the write tools
+  confirm against.
+- **Graph: 0.26–0.45 s on both versions**, for every kind of write, including the updates
+  and deletes that used to be reported as lagging for hours.
+- **`nameExact` and names-only search: seconds.** A create showed after a median 2.7–5.2 s
+  (max 5.9 s), a rename after a median 5.9–7.3 s (max 8.3 s). Deletes disappeared faster
+  than creates appeared (max 2.3 s). The documented ceiling is 15 s, and nothing came near
+  it. Of the three, the name lookup is the one that most needs the session overlay.
+- **Change log: about 1 s, up to 2.5 s.** It is slower than reading by id, so use it for
+  proof of deletes and type or link changes, not as the first check.
+- **v1 and v2 do not differ in lag.** The v2 table's higher maxima (search 8.3 s against
+  6.7 s, change log 2.5 s against 1.2 s) are within what three samples and a 0.5 s poll
+  allow. Two earlier v1 runs the same day (one at a 0.25 s poll, one at 0.5 s) landed in the
+  same ranges, so there is no sign of a version effect.
+- **Deleting a thought that is not there answers 404 on both versions** (with a problem
+  details body on both).
+
+Limits: a 10-thought brain on a quiet day, 3 samples per cell, one run per version (plus
+the earlier v1 runs). A large brain, a busy API and a desktop-synced brain were not
+measured. The probe backs off on HTTP 429, which it hit when polling at 0.25 s, so the
+default poll is now 0.5 s.
+
+### Re-measuring
+
+The probe creates, renames, links and deletes thoughts, then polls until each read path
+shows each change:
 
 - by id
 - graph
@@ -115,16 +211,19 @@ each change:
 - names-only search
 - change log
 
-It also records what deleting a missing thought answers, then deletes everything it made.
-Because it writes, **it refuses to run unless the brain's name is exactly `--scratch-brain-name`
-and the brain has no more than `--max-thoughts` thoughts.** Never point it at a brain the
-desktop app syncs, since desktop sync has resurrected API deletes.
+It also records what deleting a missing thought answers, then deletes everything it made
+(waiting out rate limits so nothing is left behind; if a delete still fails it prints
+`CLEANUP FAILED` with the ids). Every thought it makes starts with `zz-lag-probe-`, so a
+stray is easy to find and delete. Because it writes, **it refuses to run unless the brain's
+name is exactly `--scratch-brain-name` and the brain has no more than `--max-thoughts`
+thoughts.** Never point it at a brain the desktop app syncs, since desktop sync has
+resurrected API deletes.
 
     THEBRAIN_API_KEY=... uv run python scripts/probe_consistency.py \
-        --brain-id <uuid> --scratch-brain-name "<exact name>" --rounds 3 --markdown
+        --brain-id <uuid> --scratch-brain-name "<exact name>" --rounds 3 --markdown \
+        --api-version v2
 
-Paste the table into this section, with the date, and rewrite §1/§2 and the tool
-descriptions from it.
+The change log keeps an entry for every probe write, and nothing deletes those.
 
 ## 6. API v2 (the default since this server moved to it)
 
@@ -152,6 +251,30 @@ Two documented writes (in both versions) are now used:
   `relation` 2 link from the thought to the type is posted, which sets the
   type (`typeChangeVia` / `via: "type_link"`).
 
+### Checked live on 2026-12-08 (v2, "MCP Credential Vault", probe-named thoughts only)
+
+Create, rename (with an `&` in the name, which PATCH stores unescaped), note create and
+append, link create with thickness, link update, link delete, URL attach and delete, a
+repeated URL attach, one-PATCH reparent, retype by PATCH, delete with `confirm`, and the
+type-link retype all worked, and each tool reported `status: confirmed`:
+
+- A note `First.` then an append of `Second.` reads back as `First.\n\nSecond.`.
+- A link created with thickness 3 reads back 3; a thickness of 2.5 reads back 2.5 on v2 and
+  250 on v1. A link with no thickness reads `null` on v2 and `-1` on v1.
+- A repeated URL (with the host's letter case changed) answers the first attachment's id
+  with `alreadyAttached: true`; the live 409 body does carry the id the server reads.
+- A one-parent reparent moves the link in place (`moved_link_id`), and the change log
+  records `MOVED_LINK`.
+- Posting a `relation` 2 link from a thought to a type sets that thought's type, replacing
+  the old one, and answers a fresh link id. (The PATCH retype was not refused in this
+  brain, so the type link was exercised on its own, not as a fallback.)
+- A name over 1024 characters answers 400 and the PATCH of a field that cannot be patched
+  answers 400 with the list of fields that can: `/name`, `/label`, `/typeId`, `/kind`,
+  `/acType`, `/foregroundColor`, `/backgroundColor`, `/aliases`.
+- A create that names no `acType` reads back private (1) when made through the client.
+- One difference from the fake: a new link reads `direction: -1` on both versions, where
+  the fake used 0 (the fake now matches).
+
 ## Reliable-change tactic (for agents mutating the graph)
 
 Prefer **create-new + link-in-place + retire-old**, expressing the desired parent/type as
@@ -160,7 +283,7 @@ Prefer **create-new + link-in-place + retire-old**, expressing the desired paren
 thoughts, retirement via delete may itself be refused — treat those as effectively immutable
 and build alongside them.
 
-**Do not create throwaway test nodes in a *synced* brain.** The stale graph cache (§1) can be
+**Do not create throwaway test nodes in a *synced* brain.** The graph projection (§1) can be
 re-materialized by a desktop sync: on 2026-07-18 a thought deleted via the API (`GET` → 404)
 came back as a *new persistent node* grafted onto an unrelated real thought after a routine
 desktop sync. Only a desktop-side delete removed it. Use a scratch/unsynced brain for
