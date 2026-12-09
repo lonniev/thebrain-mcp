@@ -137,6 +137,7 @@ _TERMINAL_DESCRIPTIONS = {
     "FIELD_NAME": "name or id",
     "STRING": 'a "quoted string"',
     "INT": "a number",
+    "COMMA": "a comma",
 }
 
 
@@ -156,8 +157,12 @@ def _terminal_text(name: str) -> str:
 def _describe_syntax_error(query: str, error: lark_exceptions.UnexpectedInput) -> str:
     expected = getattr(error, "expected", None) or getattr(error, "allowed", None) or set()
     wanted = ", ".join(sorted({_terminal_text(name) for name in expected}))
+    where = (
+        "at the end of the query" if error.line < 0
+        else f"at line {error.line}, column {error.column}"
+    )
     return (
-        f"Syntax error at line {error.line}, column {error.column}:\n"
+        f"Syntax error {where}:\n"
         f"{error.get_context(query)}"
         + (f"Expected one of: {wanted}\n" if wanted else "")
         + "See BRAINQUERY.md for supported syntax."

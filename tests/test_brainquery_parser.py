@@ -1171,6 +1171,13 @@ class TestPlainLanguageErrors:
         assert "Expected one of: =, =~, CONTAINS, ENDS, IS, SIMILAR, STARTS" in message
         assert "__ANON" not in message and "EQUAL" not in message
 
+    def test_a_query_that_stops_short_says_so(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError) as info:
+            parse('MATCH (n {name: "X"})')
+        message = str(info.value)
+        assert message.startswith("Syntax error at the end of the query:")
+        assert "a comma" in message and "RETURN" in message
+
     def test_a_validation_error_is_not_wrapped(self) -> None:
         with pytest.raises(BrainQuerySyntaxError) as info:
             parse('MATCH (p {name: "X"}) CREATE (p)-->(n {name: "Y"})')
