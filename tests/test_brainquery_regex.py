@@ -38,15 +38,22 @@ class TestRefused:
         ("([", "^Invalid regex '\\(\\[': "),
         ("(?P<x", "^Invalid regex"),
         ("W" * (MAX_PATTERN_LENGTH + 1), f"the limit is {MAX_PATTERN_LENGTH}"),
-        ("(" * 4500 + "a" + ")" * 4500, "nested too deeply"),
         ("a{99999999999}", "repetition count that is too large"),
     ])
     def test_malformed_or_oversized(self, pattern, reason):
         with pytest.raises(RegexError, match=reason):
             check_name_regex(pattern)
 
-    def test_the_longest_allowed_pattern_is_fine(self):
-        check_name_regex("W" * MAX_PATTERN_LENGTH)
+    def test_the_cap_is_512(self):
+        assert MAX_PATTERN_LENGTH == 512
+
+    def test_exactly_512_characters_is_accepted(self):
+        check_name_regex("W" * 512)
+
+    def test_513_characters_is_refused_plainly(self):
+        with pytest.raises(RegexError) as info:
+            check_name_regex("W" * 513)
+        assert str(info.value) == "Regex is 513 characters; the limit is 512."
 
     def test_a_long_bad_pattern_is_not_echoed_whole(self):
         with pytest.raises(RegexError) as info:

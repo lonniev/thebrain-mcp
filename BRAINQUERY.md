@@ -343,7 +343,7 @@ How the region is bounded:
 - **Visits**: a query visits at most 2,000 thoughts across all its traversals (`MAX_TRAVERSAL_VISITS`); past that the traversal stops and the result carries a warning that it is truncated.
 - **Reads**: each thought's graph is read from TheBrain once per query (with siblings, for every thought, when any relationship in the query reads siblings), and the names come from those graphs.
 
-The only protection against a runaway pattern is a clock: matching runs in a child process that is stopped after 1 second, with an error asking for a simpler pattern. A pattern longer than 10,000 characters is refused, because it is compiled in the server first to report a mistake at parse time. Flags go first: `"(?i).*walsh.*"`, not `".*walsh.*(?i)"` (the error shows the fixed pattern).
+The only protection against a runaway pattern is a clock: matching runs in a child process that is stopped after 1 second, with an error asking for a simpler pattern. A pattern longer than 512 characters is refused; 512 is ample. Flags go first: `"(?i).*walsh.*"`, not `".*walsh.*(?i)"` (the error shows the fixed pattern).
 
 #### Matching by id
 

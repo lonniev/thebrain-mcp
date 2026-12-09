@@ -21,10 +21,8 @@ import re
 import sys
 
 REGEX_TIMEOUT_SECONDS = 1.0
-# Not a limit on syntax: a pattern is compiled in this process to report mistakes
-# at parse time, and compiling costs about 1.4 µs per character (2 MB: 3 s with
-# the event loop blocked). This bounds that to about 15 ms.
-MAX_PATTERN_LENGTH = 10_000
+# Not a limit on syntax: 512 is ample for a pattern over thought names.
+MAX_PATTERN_LENGTH = 512
 
 # Runs in a fresh, isolated interpreter (-I -S): reads {"pattern", "names"},
 # writes one boolean per name.
@@ -52,8 +50,6 @@ def check_name_regex(pattern: str) -> None:
         re.compile(pattern)
     except re.error as e:
         raise RegexError(_describe_re_error(pattern, e)) from e
-    except RecursionError:
-        raise RegexError("Regex is nested too deeply to compile.") from None
     except OverflowError:
         raise RegexError(
             f"Regex {_shown(pattern)} has a repetition count that is too large."
