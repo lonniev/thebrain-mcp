@@ -22,8 +22,9 @@ MATCH (n) WHERE n.name CONTAINS "MCP" RETURN n
 -- Search by prefix
 MATCH (n) WHERE n.name STARTS WITH "MCP" RETURN n
 
--- Regular expression on the whole name (case-sensitive; (?i) ignores case)
-MATCH (n) WHERE n.name =~ ".*Walsh" RETURN n
+-- Regular expression on the whole name (case-sensitive; (?i) ignores case),
+-- filtering what a traversal from a known thought reaches
+MATCH (p {name: "Leadership"})-[:CHILD*1..3]->(m) WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m
 
 -- Fuzzy/similarity search (exact first, then ranked search)
 MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n
@@ -203,6 +204,7 @@ Rules:
 - An **explicit upper bound** is always required (max 5).
 - `*N` is shorthand for `*N..N`.
 - Bare `*` and `*N..` (no upper) are rejected.
+- A query visits at most **2,000 thoughts** across all its traversals (`MAX_TRAVERSAL_VISITS`). Past that the traversal stops and the result carries a warning that it is truncated; narrow the MATCH (shorter `*N..M`, one relation type instead of `-->`, a starting thought deeper in the tree).
 - BFS traversal with cycle detection (thoughts are never visited twice). A path never comes back through a thought already on it, so `(p)-[:JUMP]->(m)-[:JUMP]->(e)` does not return `p` as an `e`.
 
 ### Multi-Hop Chains
@@ -273,7 +275,7 @@ MATCH (n) WHERE n.name STARTS WITH "MCP" RETURN n
 MATCH (n) WHERE n.name ENDS WITH "Server" RETURN n
 
 -- Regular expression, matched against the whole name
-MATCH (n) WHERE n.name =~ "(?i)^graphable.*" RETURN n
+MATCH (p {name: "Projects"})-[:CHILD*1..2]->(n) WHERE n.name =~ "(?i)^graphable.*" RETURN n
 
 -- Similarity search (exact first, then search with ranking)
 MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n
@@ -291,7 +293,7 @@ MATCH (n:Person) WHERE n.name CONTAINS "Van" RETURN n
 | `CONTAINS` | Name search + substring filter | Partial name recall |
 | `STARTS WITH` | Name search + prefix filter | You know how a name begins |
 | `ENDS WITH` | Name search + suffix filter | You know how a name ends |
-| `=~` | Name search for the pattern's literal text, then a full regex match | A pattern: alternatives, anchors, character classes |
+| `=~` | Regex (full Python `re` syntax) applied to the names of a region: what a traversal from `{name}`/`{id}` reached | A pattern, within a known part of the brain |
 | `SIMILAR` | Exact name first, then search with similarity ranking | Fuzzy/approximate lookup |
 | `n.id =` | `get_thought` by id | You have the id |
 
@@ -301,21 +303,47 @@ MATCH (n:Person) WHERE n.name CONTAINS "Van" RETURN n
 
 #### Regular expressions (`=~`)
 
-`=~` follows Cypher: the pattern (Python `re` syntax) must match the **whole** name, and matching is case-sensitive. Start the pattern with `(?i)` to ignore case.
+`=~` follows Cypher: the pattern must match the **whole** name, and matching is case-sensitive. Start the pattern with `(?i)` to ignore case. The syntax is Python's `re`, all of it — alternation, classes, lookarounds, backreferences, nested quantifiers. A string literal has no escapes, so write a double quote in a pattern as `\x22`.
 
 ```cypher
-MATCH (n) WHERE n.name =~ ".*Walsh" RETURN n               -- ends with Walsh
-MATCH (n) WHERE n.name =~ "(?i)^graphable.*" RETURN n      -- starts with graphable, any case
-MATCH (n) WHERE n.name =~ "John .*|Dave .*" RETURN n        -- either prefix
+-- Names under a thought that end with Walsh
 MATCH (p {name: "Leadership"})-[:CHILD]->(m) WHERE m.name =~ ".*Walsh" RETURN m
+
+-- Any depth up to 3, any case, a wildcard in the middle of a word
+MATCH (p {name: "Graphable — Leadership & Bench"})-[:CHILD*1..3]->(m)
+WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m
+
+-- By id
+MATCH (p {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"})-->(m) WHERE m.name =~ "John (?=Walsh).*" RETURN m
+
+-- A thought you already found by name or id, confirmed by a regex
+MATCH (n {name: "John Walsh"}) WHERE n.name =~ "(?i).*[Ww].lsh" RETURN n
 ```
 
-TheBrain has no way to list every thought, so a top-level `=~` (one that has to find thoughts, not filter a chain) first runs a name search for the pattern's literal text — each alternative's longest literal run, at least 2 characters — takes up to 200 results per search, applies the regex, and adds thoughts created earlier in the session. A pattern with no literal text, like `.*` or `[A-Z].*`, is an error: add a word, or traverse from a known thought and filter there. The result carries a warning that the search index can be incomplete, and another when a search hit its 200-result limit.
+##### A regex needs a scope
 
-Patterns are guarded so a query cannot hang the server:
-- at most 200 characters;
-- no nested quantifiers like `(a+)+` or `(\w+\s?)*`, no backreferences, no lookahead or lookbehind;
-- matching stops after 1 second with an error asking for a simpler pattern.
+TheBrain can fetch the thoughts around one you name, but it cannot list every thought, and its name search finds only whole words and word beginnings, never a fragment from the middle of a word. So a regex cannot *find* anything: it **filters a region**. As in Gremlin, BrainQuery refuses a "full scan". A `=~` is scoped when its variable is
+
+- reached by a traversal (`-[:CHILD*1..3]->`, `-->`, `<-[:CHILD]-`, …) from a node that has `{name: "…"}` or `{id: "…"}`; the planner fetches the names of what the traversal reaches and filters them locally; or
+- the anchor itself: the node has `{name: "…"}` or `{id: "…"}` and the `=~` confirms it. (With `{name}` beside any other WHERE operator, the WHERE still drives the lookup and the name is ignored.)
+
+An unscoped `=~` — `MATCH (n) WHERE n.name =~ "(?i).*walsh.*" RETURN n`, or one on a node nothing anchors — is refused **before any call**, with an error that shows the scoped forms built from your own pattern:
+
+```
+=~ "(?i).*walsh.*" would scan every thought in the brain. … Scope it:
+  - start from a known thought: MATCH (p {name: "…"})-[:CHILD*1..3]->(n) WHERE n.name =~ "(?i).*walsh.*" RETURN n
+  - or from its id: MATCH (p {id: "…"})-[:CHILD*1..3]->(n) WHERE n.name =~ "(?i).*walsh.*" RETURN n
+  - or put {name: "…"} or {id: "…"} on the node itself and keep the =~ to confirm it.
+```
+
+This holds beside other operators too: `n.name CONTAINS "Walsh" AND n.name =~ ".*h"` is refused; anchor the node, or look it up with `CONTAINS` and filter in a traversal. A `=~` under `NOT` only filters, like any other.
+
+How the region is bounded:
+- **Hops**: an explicit upper bound is required, at most 5 (`MAX_HOP_DEPTH`).
+- **Visits**: a query visits at most 2,000 thoughts across all its traversals (`MAX_TRAVERSAL_VISITS`); past that the traversal stops and the result carries a warning that it is truncated.
+- **Reads**: each thought's graph is read from TheBrain once per query (with siblings, for every thought, when any relationship in the query reads siblings), and the names come from those graphs.
+
+The only protection against a runaway pattern is a clock: matching runs in a child process that is stopped after 1 second, with an error asking for a simpler pattern. A pattern longer than 512 characters is refused; 512 is ample. Flags go first: `"(?i).*walsh.*"`, not `".*walsh.*(?i)"` (the error shows the fixed pattern).
 
 #### Matching by id
 
@@ -324,7 +352,7 @@ Patterns are guarded so a query cannot hang the server:
 ```cypher
 MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"}) RETURN n
 MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"})-[:CHILD]->(c) RETURN c
-MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"}) WHERE n.name =~ ".*Walsh" RETURN n
+MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"}) WHERE n.name =~ ".*Walsh" RETURN n   -- the regex confirms it
 ```
 
 #### Compound WHERE Conditions
@@ -436,7 +464,7 @@ MATCH (s {name: "Start"})-[:JUMP]->(m)-[:JUMP]->(e) RETURN m, e
 -- "rows": [{"m": M1, "e": E1}, {"m": M2, "e": E2}]
 ```
 
-Patterns separated by commas multiply into rows; past 500 rows the list is cut short with a warning. Any `warnings` (an incomplete index, a cut-short list) come back in the result.
+Patterns separated by commas multiply into rows; past 500 rows the list is cut short with a warning. Any `warnings` (a truncated traversal, a cut-short list) come back in the result.
 
 ### WRITE Queries (CREATE)
 
@@ -678,7 +706,7 @@ When executing a MATCH, the query planner resolves nodes by operator:
 | `CONTAINS` | `search_thoughts(names only)` → post-filter by substring |
 | `STARTS WITH` | `search_thoughts(names only)` → post-filter by prefix |
 | `ENDS WITH` | `search_thoughts(names only)` → post-filter by suffix |
-| `=~` | `search_thoughts(names only, 200)` per literal term → full regex match, plus session-created thoughts |
+| `=~` | No lookup, ever. Filters what a traversal reached (names come from `get_thought_graph`, read once per thought), or confirms an `{id}`/`{name}` node. Otherwise refused before any call |
 | `SIMILAR` | `get_thought_by_name()` first, then `search_thoughts()` fallback with similarity ranking |
 | Type label only | `get_types()` → return the type thought itself |
 

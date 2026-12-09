@@ -15,7 +15,7 @@ from thebrain_mcp.brainquery import (
     WhereXor,
     parse,
 )
-from thebrain_mcp.brainquery.ir import ReturnField
+from thebrain_mcp.brainquery.ir import MAX_HOP_DEPTH, ReturnField
 from thebrain_mcp.brainquery.parser import BrainQuerySyntaxError
 
 # ---------------------------------------------------------------------------
@@ -150,6 +150,11 @@ class TestVariableLengthPaths:
     def test_rejects_unbounded_range(self) -> None:
         with pytest.raises(BrainQuerySyntaxError, match="Unbounded"):
             parse('MATCH (n)-[:CHILD*2..]->(m) RETURN m')
+
+    @pytest.mark.parametrize("hops", ["*", "*2.."])
+    def test_unbounded_errors_name_the_cap(self, hops: str) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match=f"max (upper bound )?{MAX_HOP_DEPTH}"):
+            parse(f'MATCH (n {{name: "R"}})-[:CHILD{hops}]->(m) RETURN m')
 
     def test_rejects_exceeding_max_depth(self) -> None:
         with pytest.raises(BrainQuerySyntaxError, match="Maximum hop depth"):
@@ -365,9 +370,26 @@ class TestWhereClause:
         assert q.where_expr.operator == "SIMILAR"
         assert q.where_expr.value == "Claude"
 
-    def test_an_unsafe_regex_is_a_syntax_error(self) -> None:
-        with pytest.raises(BrainQuerySyntaxError, match="^Nested quantifiers"):
-            parse('MATCH (n) WHERE n.name =~ "(a+)+" RETURN n')
+    def test_a_flag_group_after_the_start_says_where_it_goes(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError) as info:
+            parse('MATCH (n) WHERE n.name =~ ".*[Ww].lsh.*(?i)" RETURN n')
+        assert str(info.value) == (
+            'Put (?i) at the start of the pattern: use "(?i).*[Ww].lsh.*" '
+            'instead of ".*[Ww].lsh.*(?i)".'
+        )
+
+    def test_several_misplaced_flags_are_gathered(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match=r'Put \(\?is\) at the start'):
+            parse('MATCH (n) WHERE n.name =~ "walsh(?i)(?s)" RETURN n')
+
+    def test_a_malformed_regex_is_a_syntax_error(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match=r"^Invalid regex '\(\[':"):
+            parse('MATCH (n) WHERE n.name =~ "([" RETURN n')
+
+    @pytest.mark.parametrize("pattern", ["(a+)+", r"(\w)\1", "(?<=John )Walsh", "(?=x).*"])
+    def test_any_other_regex_syntax_parses(self, pattern: str) -> None:
+        q = parse(f'MATCH (p {{name: "R"}})-->(n) WHERE n.name =~ "{pattern}" RETURN n')
+        assert q.where_expr.value == pattern
 
     def test_case_insensitive_starts_with(self) -> None:
         q = parse('MATCH (n) WHERE n.name starts with "X" RETURN n')
