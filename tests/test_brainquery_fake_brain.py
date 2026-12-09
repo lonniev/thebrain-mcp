@@ -126,12 +126,14 @@ class TestRegexOperator:
 
         assert any("hit its 2-result limit" in w for w in result["warnings"])
 
-    async def test_a_regex_without_literal_text_is_refused(self, brain_api, walsh_brain):
+    async def test_a_regex_without_a_literal_word_is_refused_before_any_call(
+        self, brain_api, walsh_brain
+    ):
         result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ "J.*" RETURN n')
 
         assert not result["success"]
-        assert "no literal text to search for" in result["errors"][0]
-        assert walsh_brain.calls("GET", r"^/search/") == []
+        assert "would scan every thought" in result["errors"][0]
+        assert walsh_brain.requests == []
 
     async def test_a_thought_written_this_session_is_found_inside_the_index_lag(
         self, brain_api, walsh_brain
@@ -166,41 +168,139 @@ class TestRegexOperator:
         assert "took longer than 0.3 s" in result["errors"][0]
 
 
-class TestRegexSearchesWordStarts:
-    """TheBrain's search finds words and word beginnings, so =~ only finds what it can search."""
+SCOPED = (
+    'MATCH (p {name: "Leadership"})-[:CHILD*1..2]->(m) '
+    'WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m'
+)
 
-    async def test_a_literal_from_the_middle_of_a_word_finds_nothing(
+
+class TestRegexNeedsAScope:
+    """TheBrain searches whole words and word beginnings; a =~ that cannot be searched
+    for must be anchored on a known thought, or it would be a scan of the whole brain."""
+
+    async def test_a_literal_from_the_middle_of_a_word_is_a_full_scan(
         self, brain_api, walsh_brain
     ):
         result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ "(?i).*[Ww].lsh.*" RETURN n')
 
-        assert result["success"] and result["results"]["n"] == []
-        assert [p["queryText"] for p in _params(walsh_brain, r"^/search/")] == [["lsh"]]
+        assert not result["success"] and "results" not in result
+        error = result["errors"][0]
+        assert 'would scan every thought' in error
+        assert walsh_brain.requests == []
+        # The way out is built from the caller's own pattern and variable.
+        assert (
+            'MATCH (p {name: "…"})-[:CHILD*1..3]->(n) '
+            'WHERE n.name =~ "(?i).*[Ww].lsh.*" RETURN n'
+        ) in error
+        assert 'MATCH (p {id: "…"})-[:CHILD*1..3]->(n)' in error
 
-    async def test_a_literal_word_finds_it(self, brain_api, walsh_brain):
+    async def test_the_example_avoids_the_anchor_variable_name(self, brain_api, walsh_brain):
+        result = await bql(brain_api, 'MATCH (p) WHERE p.name =~ ".*[Ww].lsh" RETURN p')
+
+        assert 'MATCH (q {name: "…"})-[:CHILD*1..3]->(p)' in result["errors"][0]
+
+    async def test_a_literal_word_after_dot_star_is_searched(self, brain_api, walsh_brain):
         result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ "(?i).*walsh.*" RETURN n')
 
         assert sorted(_names(result, "n")) == ["John Walsh", "Mary Walsh-Ng"]
+        assert [p["queryText"] for p in _params(walsh_brain, r"^/search/")] == [["walsh"]]
+
+    @pytest.mark.parametrize("pattern", [
+        r"(?i)Mary\s+walsh.*",
+        r"(?i)^mary walsh.*",
+        r"(?i).*\bwalsh-ng",
+    ])
+    async def test_a_word_start_after_space_caret_or_boundary_counts(
+        self, brain_api, walsh_brain, pattern
+    ):
+        result = await bql(brain_api, f'MATCH (n) WHERE n.name =~ "{pattern}" RETURN n')
+
+        assert _names(result, "n") == ["Mary Walsh-Ng"]
+
+    async def test_every_alternative_needs_a_searchable_word(self, brain_api, walsh_brain):
+        result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ "John .*|.*[Ww].lsh" RETURN n')
+
+        assert not result["success"] and "would scan every thought" in result["errors"][0]
+        assert walsh_brain.requests == []
 
     async def test_scoped_under_a_known_thought_the_same_pattern_finds_it(
         self, brain_api, walsh_brain
     ):
-        result = await bql(
-            brain_api,
-            'MATCH (p {name: "Leadership"})-[:CHILD*1..2]->(m) '
-            'WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m',
-        )
+        result = await bql(brain_api, SCOPED)
+
+        assert sorted(_names(result, "m")) == ["John Walsh", "Mary Walsh-Ng"]
+        assert walsh_brain.calls("GET", r"^/search/") == []
+
+    async def test_scoped_by_id(self, brain_api, walsh_brain):
+        lead = _id(walsh_brain, "Leadership")
+        result = await bql(brain_api, SCOPED.replace('{name: "Leadership"}', f'{{id: "{lead}"}}'))
 
         assert sorted(_names(result, "m")) == ["John Walsh", "Mary Walsh-Ng"]
 
-    async def test_a_name_on_the_node_is_ignored_when_a_regex_drives(
+    async def test_an_unsearchable_regex_on_an_unanchored_source_is_refused(
         self, brain_api, walsh_brain
     ):
         result = await bql(
-            brain_api, 'MATCH (n {name: "Dave Perrett"}) WHERE n.name =~ ".*Walsh" RETURN n'
+            brain_api, 'MATCH (a)-[:CHILD]->(m) WHERE a.name =~ ".*[Ww].lsh" RETURN m'
         )
 
-        assert _names(result, "n") == ["John Walsh"]
+        assert not result["success"] and "would scan every thought" in result["errors"][0]
+        assert walsh_brain.requests == []
+
+    async def test_a_name_anchors_the_node_and_the_regex_confirms_it(
+        self, brain_api, walsh_brain
+    ):
+        query = 'MATCH (n {name: "%s"}) WHERE n.name =~ "(?i).*[Ww].lsh.*" RETURN n'
+
+        assert _names(await bql(brain_api, query % "John Walsh"), "n") == ["John Walsh"]
+        assert (await bql(brain_api, query % "Dave Perrett"))["results"]["n"] == []
+        assert walsh_brain.calls("GET", r"^/search/") == []
+
+    async def test_an_id_anchors_the_node_and_the_regex_confirms_it(self, brain_api, walsh_brain):
+        john = _id(walsh_brain, "John Walsh")
+        query = f'MATCH (n {{id: "{john}"}}) WHERE n.name =~ "%s" RETURN n'
+
+        assert _names(await bql(brain_api, query % ".*[Ww].lsh"), "n") == ["John Walsh"]
+        assert (await bql(brain_api, query % ".*Perrett"))["results"]["n"] == []
+
+    async def test_a_name_beside_another_operator_is_still_ignored(self, brain_api, walsh_brain):
+        result = await bql(
+            brain_api,
+            'MATCH (n {name: "Dave Perrett"}) WHERE n.name CONTAINS "Walsh" RETURN n',
+        )
+
+        assert sorted(_names(result, "n")) == ["John Walsh", "Mary Walsh-Ng"]
+
+    async def test_a_not_regex_only_filters_so_it_needs_no_literal(self, brain_api, walsh_brain):
+        result = await bql(
+            brain_api,
+            'MATCH (p {name: "Leadership"})-[:CHILD]->(m) '
+            'WHERE NOT m.name =~ ".*[Ww].lsh.*" RETURN m',
+        )
+
+        assert _names(result, "m") == ["Dave Perrett"]
+
+    async def test_a_class_at_a_word_start_is_searched_as_one_word(self, brain_api, walsh_brain):
+        result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ ".*[Ww]alsh.*" RETURN n')
+
+        assert sorted(_names(result, "n")) == ["John Walsh", "Mary Walsh-Ng"]
+        assert [p["queryText"] for p in _params(walsh_brain, r"^/search/")] == [["Walsh"]]
+
+    async def test_an_alternation_is_searched_word_by_word(self, brain_api, walsh_brain):
+        result = await bql(
+            brain_api, 'MATCH (n) WHERE n.name =~ ".*(Walsh|Perrett).*" RETURN n'
+        )
+
+        assert sorted(_names(result, "n")) == ["Dave Perrett", "John Walsh", "Mary Walsh-Ng"]
+        assert [p["queryText"] for p in _params(walsh_brain, r"^/search/")] == [
+            ["Walsh"], ["Perrett"]
+        ]
+
+    async def test_too_many_searches_is_a_full_scan(self, brain_api, walsh_brain):
+        result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ ".*[a-z]alsh.*" RETURN n')
+
+        assert not result["success"] and "would scan every thought" in result["errors"][0]
+        assert walsh_brain.requests == []
 
 
 class TestSimilar:
@@ -272,6 +372,63 @@ def jump_brain(fake_brain: FakeBrain) -> FakeBrain:
     for a, b in [("Start", "M1"), ("Start", "M2"), ("M1", "E1"), ("M2", "E2")]:
         fake_brain.seed_link(ids[a], ids[b], relation=3)
     return fake_brain
+
+
+class TestTraversalCap:
+    @pytest.fixture
+    def wide_brain(self, fake_brain: FakeBrain) -> FakeBrain:
+        root = fake_brain.seed_thought("Root")
+        for i in range(3):
+            child = fake_brain.seed_thought(f"Child {i}", parent_id=root)
+            for j in range(2):
+                fake_brain.seed_thought(f"Grandchild {i}.{j}", parent_id=child)
+        return fake_brain
+
+    QUERY = 'MATCH (r {name: "Root"})-[:CHILD*1..2]->(m) RETURN m'
+
+    async def test_a_traversal_within_the_cap_is_whole_and_unwarned(self, brain_api, wide_brain):
+        result = await bql(brain_api, self.QUERY)
+
+        assert len(result["results"]["m"]) == 9
+        assert "warnings" not in result
+
+    async def test_a_traversal_past_the_cap_stops_and_says_so(
+        self, brain_api, wide_brain, monkeypatch
+    ):
+        monkeypatch.setattr(planner, "MAX_TRAVERSAL_VISITS", 5)
+
+        result = await bql(brain_api, self.QUERY)
+
+        assert result["success"] and len(result["results"]["m"]) == 5
+        assert result["warnings"] == [
+            "The traversal stopped after visiting 5 thoughts, so the result is truncated. "
+            "Narrow the MATCH: a shorter *N..M, one relation type instead of -->, or a "
+            "starting thought deeper in the tree."
+        ]
+
+    async def test_the_cap_counts_every_hop_of_every_pattern_in_a_query(
+        self, brain_api, wide_brain, monkeypatch
+    ):
+        monkeypatch.setattr(planner, "MAX_TRAVERSAL_VISITS", 5)
+
+        result = await bql(
+            brain_api,
+            'MATCH (a {name: "Root"})-[:CHILD]->(b), (c {name: "Child 0"})-[:CHILD]->(d) '
+            'RETURN b, d',
+        )
+
+        assert len(result["results"]["b"]) == 3 and len(result["results"]["d"]) == 2
+        assert "warnings" not in result  # 3 + 2 visits: exactly within the cap
+
+        monkeypatch.setattr(planner, "MAX_TRAVERSAL_VISITS", 4)
+        result = await bql(
+            brain_api,
+            'MATCH (a {name: "Root"})-[:CHILD]->(b), (c {name: "Child 0"})-[:CHILD]->(d) '
+            'RETURN b, d',
+        )
+
+        assert len(result["results"]["b"]) == 3 and len(result["results"]["d"]) == 1
+        assert "truncated" in result["warnings"][0]
 
 
 class TestPairedRows:

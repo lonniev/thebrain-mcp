@@ -223,12 +223,12 @@ def _check_unsupported(query: str) -> None:
     if re.search(r'\*\s*\]', query):
         raise BrainQuerySyntaxError(
             "Unbounded variable-length paths (*) are not allowed. "
-            "Use *N (fixed hops) or *N..M (range, max upper bound 5)."
+            f"Use *N (fixed hops) or *N..M (range, max upper bound {MAX_HOP_DEPTH})."
         )
     if re.search(r'\*\s*\d+\s*\.\.\s*\]', query):
         raise BrainQuerySyntaxError(
             "Unbounded variable-length paths (*N..) are not allowed. "
-            "Provide an explicit upper bound: *N..M (max 5)."
+            f"Provide an explicit upper bound: *N..M (max {MAX_HOP_DEPTH})."
         )
 
 

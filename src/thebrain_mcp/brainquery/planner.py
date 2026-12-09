@@ -17,6 +17,7 @@ from thebrain_mcp.api.errors import TheBrainNotFoundError
 from thebrain_mcp.api.models import Link, Thought, ThoughtGraph
 from thebrain_mcp.brainquery.ir import (
     MAX_DELETE_BATCH,
+    MAX_HOP_DEPTH,
     MAX_SET_BATCH,
     SETTABLE_PROPERTIES,
     BrainQuery,
@@ -36,6 +37,7 @@ from thebrain_mcp.brainquery.ir import (
     collect_variables,
 )
 from thebrain_mcp.brainquery.regex import (
+    MAX_SEARCH_TERMS,
     MIN_LITERAL_LENGTH,
     compile_name_regex,
     fullmatch_names,
@@ -73,6 +75,10 @@ REGEX_SEARCH_LIMIT = 200
 
 # Paired rows are a product across patterns; past this many they are cut short.
 MAX_ROWS = 500
+
+# A query's traversals visit at most this many thoughts in all; past it the
+# result is cut short. (The hop limit, MAX_HOP_DEPTH, is checked by the parser.)
+MAX_TRAVERSAL_VISITS = 2000
 
 INDEX_WARNING = (
     "=~ found its candidates through TheBrain's name search index, which can be "
@@ -197,6 +203,7 @@ class _Context:
     brain_id: str
     types: _TypeCache
     warnings: list[str] = field(default_factory=list)
+    visits: int = 0
     _graphs: dict[tuple[str, bool], ThoughtGraph | None] = field(default_factory=dict)
 
     @classmethod
@@ -206,6 +213,18 @@ class _Context:
     def warn(self, message: str) -> None:
         if message not in self.warnings:
             self.warnings.append(message)
+
+    def visit(self) -> bool:
+        """Count one thought visited by a traversal; False (with a warning) at the cap."""
+        if self.visits >= MAX_TRAVERSAL_VISITS:
+            self.warn(
+                f"The traversal stopped after visiting {MAX_TRAVERSAL_VISITS} thoughts, "
+                f"so the result is truncated. Narrow the MATCH: a shorter *N..M, one "
+                f"relation type instead of -->, or a starting thought deeper in the tree."
+            )
+            return False
+        self.visits += 1
+        return True
 
     async def graph(self, thought_id: str, *, siblings: bool) -> ThoughtGraph | None:
         """A thought's graph, read once per execution; None when TheBrain refuses it."""
@@ -293,20 +312,36 @@ async def _resolve_similar(
     return candidates
 
 
+def _regex_search_terms(clause: WhereClause) -> tuple[str, ...]:
+    """The words a top-level =~ searches for; a pattern with none is a full scan, refused."""
+    terms = compile_name_regex(clause.value).search_terms
+    if not terms:
+        raise ValueError(_full_scan_message(clause))
+    return terms
+
+
+def _full_scan_message(clause: WhereClause) -> str:
+    var, pattern = clause.variable, clause.value
+    anchor = "p" if var != "p" else "q"
+    scoped = f"-[:CHILD*1..3]->({var}) WHERE {var}.name =~ \"{pattern}\" RETURN {var}"
+    return (
+        f"=~ \"{pattern}\" would scan every thought in the brain, and TheBrain cannot "
+        f"do that: its name search finds whole words and word beginnings, so a pattern "
+        f"needs a literal word of at least {MIN_LITERAL_LENGTH} characters at a word start "
+        f"(first, or after .*, \\b, \\s, a space or ^) in every alternative, and at most "
+        f"{MAX_SEARCH_TERMS} words to search for. This one has none. Scope it instead:\n"
+        f"  - start from a known thought and traverse (up to {MAX_HOP_DEPTH} hops): "
+        f"MATCH ({anchor} {{name: \"…\"}}){scoped}\n"
+        f"  - or start from its id: MATCH ({anchor} {{id: \"…\"}}){scoped}\n"
+        f"  - or add a literal word that starts the name or follows .* or a space, "
+        f"such as \".*Walsh.*\"."
+    )
+
+
 async def _resolve_regex(ctx: _Context, clause: WhereClause) -> list[Thought]:
-    """Resolve a top-level =~: search names for its literal, then apply the regex."""
-    regex = compile_name_regex(clause.value)
-    if not regex.search_terms:
-        raise ValueError(
-            f"=~ \"{clause.value}\" has no literal text to search for. TheBrain has no "
-            f"regex index, so a =~ that starts a MATCH needs at least "
-            f"{MIN_LITERAL_LENGTH} literal characters every match contains, such as "
-            f"\".*Walsh\" or \"^Graph.*\" (one per alternative of a|b). Add literal "
-            f"text, or traverse from a known thought: "
-            f"MATCH (p {{name: \"…\"}})-->(m) WHERE m.name =~ \"{clause.value}\"."
-        )
+    """Resolve a top-level =~: search names for its words, then apply the regex."""
     candidates: list[Thought] = []
-    for term in regex.search_terms:
+    for term in _regex_search_terms(clause):
         found = await _resolve_by_search(
             ctx.api, ctx.brain_id, term, max_results=REGEX_SEARCH_LIMIT
         )
@@ -631,6 +666,29 @@ async def _evaluate_where(ctx: _Context, expr: WhereExpression) -> list[Thought]
     return []
 
 
+def _regex_lookups(expr: WhereExpression) -> list[WhereClause]:
+    """The =~ clauses of *expr* that look thoughts up, which a NOT only filters."""
+    if isinstance(expr, WhereClause):
+        return [expr] if expr.operator == "=~" and expr.field == "name" else []
+    if isinstance(expr, (WhereAnd, WhereOr, WhereXor)):
+        return [c for operand in expr.operands for c in _regex_lookups(operand)]
+    return []
+
+
+def _anchored(node: NodePattern, var_where: WhereExpression | None) -> bool:
+    """Whether a node is found by its id or name, so its WHERE only confirms it.
+
+    An {id} always anchors. A {name} anchors beside a =~, which would otherwise
+    ignore it and search for the pattern; beside any other WHERE the WHERE drives
+    and the name is ignored (an old quirk, kept).
+    """
+    if node.properties.get("id"):
+        return True
+    return bool(node.properties.get("name")) and (
+        var_where is None or bool(_regex_lookups(var_where))
+    )
+
+
 async def _resolve_node(
     ctx: _Context,
     node: NodePattern,
@@ -640,7 +698,8 @@ async def _resolve_node(
 
     Dispatch by operator:
     - {id: "…"} or WHERE n.id = → get_thought by id (missing id is an error)
-    - {name: "value"} or WHERE = → strict exact match (no fallback)
+    - {name: "value"} or WHERE = → strict exact match (no fallback); beside a
+      WHERE =~ the name finds the thought and the regex confirms it
     - WHERE CONTAINS  → name search + substring filter
     - WHERE STARTS WITH → name search + prefix filter
     - WHERE ENDS WITH → name search + suffix filter
@@ -652,11 +711,14 @@ async def _resolve_node(
     name_exact = node.properties.get("name")
     candidates: list[Thought] = []
 
-    if by_id:
-        # An id names one thought; name and WHERE then only confirm it.
-        candidates = await _resolve_by_id(ctx, by_id)
-        if name_exact:
-            candidates = [t for t in candidates if t.name == name_exact]
+    if _anchored(node, var_where):
+        # An id or a name names the thought; the WHERE then only confirms it.
+        if by_id:
+            candidates = await _resolve_by_id(ctx, by_id)
+            if name_exact:
+                candidates = [t for t in candidates if t.name == name_exact]
+        else:
+            candidates = await _resolve_exact(ctx.api, ctx.brain_id, name_exact)
         if var_where:
             candidates = await _apply_filter(candidates, var_where)
     elif var_where:
@@ -717,6 +779,8 @@ async def _reach(
             for t in await _neighbours(ctx, thought.id, attrs):
                 if t.id in visited:
                     continue
+                if not ctx.visit():
+                    return reached
                 visited.add(t.id)
                 next_frontier.append(t)
                 if depth >= rel.min_hops:
@@ -912,10 +976,17 @@ async def _execute_match(
 
     # Targets that have their own criteria get resolved directly, then kept only
     # where a relationship reaches them.
+    # The rest are found by name search, so refuse a =~ that would scan every
+    # thought before making any API call.
+    lookups = [n for n in match_nodes if n.variable not in target_vars - has_own_criteria]
+    for node in lookups:
+        var_where = var_wheres.get(node.variable)
+        if var_where and not _anchored(node, var_where):
+            for clause in _regex_lookups(var_where):
+                _regex_search_terms(clause)
+
     direct: dict[str, list[Thought]] = {}
-    for node in match_nodes:
-        if node.variable in target_vars - has_own_criteria:
-            continue  # Will be resolved via relationship traversal
+    for node in lookups:
         direct[node.variable] = await _resolve_node(ctx, node, var_wheres.get(node.variable))
         resolved[node.variable] = direct[node.variable]
 
