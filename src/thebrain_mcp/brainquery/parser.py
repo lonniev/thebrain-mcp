@@ -6,6 +6,7 @@ import re
 
 from lark import Lark, Transformer, v_args
 from lark import exceptions as lark_exceptions
+from lark.lexer import PatternStr
 
 from thebrain_mcp.brainquery.ir import (
     MAX_HOP_DEPTH,
@@ -26,6 +27,7 @@ from thebrain_mcp.brainquery.ir import (
     WhereOr,
     WhereXor,
 )
+from thebrain_mcp.brainquery.regex import RegexError, compile_name_regex
 
 # ---------------------------------------------------------------------------
 # Lark grammar
@@ -54,18 +56,21 @@ _GRAMMAR = r"""
 
     node_pattern: "(" VARIABLE (":" TYPE_LABEL)? ("{" property_map "}")? ")"
 
-    rel_pattern: "-->"                                              -> rel_any_arrow
-              | "-[" "]->"                                          -> rel_empty_bracket
-              | "-[" VARIABLE ":" relation_types hop_spec? "]->"    -> rel_pattern_named
-              | "-[" ":" relation_types hop_spec? "]->"             -> rel_typed
-              | "-[" hop_spec "]->"                                 -> rel_wildcard_hops
-              | "-[" VARIABLE hop_spec? "]->"                       -> rel_var_wildcard
+    rel_pattern: "-->"                  -> rel_any_arrow
+              | "-[" rel_body? "]->"    -> rel_out
+              | "<-[" rel_body? "]-"    -> rel_in
+              | "-[" rel_body? "]-"     -> rel_both
+    rel_body: VARIABLE ":" relation_types hop_spec?    -> body_named
+            | ":" relation_types hop_spec?             -> body_typed
+            | hop_spec                                 -> body_hops
+            | VARIABLE hop_spec?                       -> body_variable
     relation_types: REL_TYPE ("|" REL_TYPE)*
     hop_spec: "*" INT ".." INT  -> hop_range
             | "*" INT           -> hop_fixed
 
     property_map: property ("," property)*
-    property: "name"i ":" STRING
+    property: "name"i ":" STRING -> name_property
+            | "id"i ":" STRING   -> id_property
 
     where_clause: "WHERE"i or_expr
     or_expr: xor_expr (_OR xor_expr)*
@@ -77,11 +82,13 @@ _GRAMMAR = r"""
               | VARIABLE "." VARIABLE _IS _NOT _NULL -> is_not_null
               | VARIABLE "." VARIABLE _IS _NULL -> is_null
               | VARIABLE "." "name"i where_op STRING
+              | VARIABLE "." "id"i "=" STRING -> id_equals
     where_op: "=" -> eq_op
             | "CONTAINS"i -> contains_op
             | "STARTS"i "WITH"i -> starts_with_op
             | "ENDS"i "WITH"i -> ends_with_op
-            | "=~" -> similar_op
+            | "=~" -> regex_op
+            | "SIMILAR"i -> similar_op
     _OR: /OR/i
     _XOR: /XOR/i
     _AND: /AND/i
@@ -121,6 +128,41 @@ _GRAMMAR = r"""
 
 _parser = Lark(_GRAMMAR, parser="earley", ambiguity="resolve")
 
+# How a syntax error names what it expected: Lark's terminal names (EQUAL,
+# __ANON_4, _IS…) mean nothing to a caller, so name each by its text.
+_TERMINAL_DESCRIPTIONS = {
+    "VARIABLE": "a variable name",
+    "TYPE_LABEL": "a type label",
+    "REL_TYPE": "CHILD, PARENT, JUMP or SIBLING",
+    "FIELD_NAME": "name or id",
+    "STRING": 'a "quoted string"',
+    "INT": "a number",
+}
+
+
+_TERMINALS = {t.name: t for t in _parser.terminals}
+
+
+def _terminal_text(name: str) -> str:
+    if name in _TERMINAL_DESCRIPTIONS:
+        return _TERMINAL_DESCRIPTIONS[name]
+    terminal = _TERMINALS[name]
+    if isinstance(terminal.pattern, PatternStr):
+        return terminal.pattern.value
+    # Keyword terminals such as _OR are /OR/i: the word itself.
+    return terminal.pattern.value if terminal.pattern.value.isalpha() else name
+
+
+def _describe_syntax_error(query: str, error: lark_exceptions.UnexpectedInput) -> str:
+    expected = getattr(error, "expected", None) or getattr(error, "allowed", None) or set()
+    wanted = ", ".join(sorted({_terminal_text(name) for name in expected}))
+    return (
+        f"Syntax error at line {error.line}, column {error.column}:\n"
+        f"{error.get_context(query)}"
+        + (f"Expected one of: {wanted}\n" if wanted else "")
+        + "See BRAINQUERY.md for supported syntax."
+    )
+
 # ---------------------------------------------------------------------------
 # Unsupported syntax detection
 # ---------------------------------------------------------------------------
@@ -133,22 +175,45 @@ _UNSUPPORTED = {
     "WITH": "Multi-part queries are not supported.",
 }
 
+# Cypher RETURN modifiers BrainQuery does not have, checked after RETURN only.
+_RETURN_MODIFIERS = {
+    "DISTINCT": "Each variable already lists a thought once.",
+    "ORDER BY": "Results are unordered; sort them after the query.",
+    "SKIP": "Paging is not supported; narrow the MATCH instead.",
+    "LIMIT": "Paging is not supported; narrow the MATCH instead.",
+    "AS": "Aliases are not supported; RETURN n, n.name or n.id.",
+}
+
+_RETURN_FIELDS = ("name", "id")
+
 
 def _check_unsupported(query: str) -> None:
-    """Check for unsupported Cypher keywords and give helpful errors."""
+    """Check for unsupported Cypher syntax and give plain-language errors."""
     # Strip quoted strings so keywords inside string literals are ignored
     stripped = re.sub(r'"[^"]*"', '', query)
-    upper = stripped.upper().split()
+    # "--" starts a comment, so a bare (a)--(b) or (a)<--(b) would vanish into one.
+    if re.search(r"\)\s*<?--(?!>)\s*\(", stripped):
+        raise BrainQuerySyntaxError(
+            "'--' starts a comment in BrainQuery, so it cannot join two nodes. "
+            "Write (a)-[]-(b) for an undirected relationship, (a)<-[]-(b) for a "
+            "left arrow, or (a)-->(b)."
+        )
+    stripped = re.sub(r"--(?!>)[^\n]*", "", stripped)
+    for op in ("<>", "!="):
+        if op in stripped:
+            raise BrainQuerySyntaxError(
+                f"'{op}' is not supported. Negate an equality instead: "
+                f'WHERE NOT n.name = "value".'
+            )
+    upper = re.sub(r"\b(STARTS|ENDS)\s+WITH\b", "", stripped.upper())
     for keyword, suggestion in _UNSUPPORTED.items():
-        if keyword in upper:
-            # "WITH" is valid inside "STARTS WITH" and "ENDS WITH"
-            if keyword == "WITH":
-                idx = upper.index("WITH")
-                if idx > 0 and upper[idx - 1] in ("STARTS", "ENDS"):
-                    continue
+        if re.search(rf"\b{keyword}\b", upper):
             raise BrainQuerySyntaxError(
                 f"'{keyword}' is not supported in BrainQuery. {suggestion}"
             )
+    returned = re.search(r"\bRETURN\b(.*)", stripped, re.IGNORECASE | re.DOTALL)
+    if returned:
+        _check_return(returned.group(1))
     # Reject unbounded variable-length paths (bare * or *N.. without upper bound)
     if re.search(r'\*\s*\]', query):
         raise BrainQuerySyntaxError(
@@ -162,6 +227,24 @@ def _check_unsupported(query: str) -> None:
         )
 
 
+def _check_return(clause: str) -> None:
+    """Plain-language errors for what RETURN cannot do."""
+    upper = clause.upper()
+    for modifier, suggestion in _RETURN_MODIFIERS.items():
+        words = r"\s+".join(modifier.split())
+        if re.search(rf"\b{words}\b", upper):
+            raise BrainQuerySyntaxError(
+                f"'{modifier}' is not supported in RETURN. {suggestion}"
+            )
+    for variable, prop in re.findall(r"\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)", clause):
+        if prop.lower() not in _RETURN_FIELDS:
+            raise BrainQuerySyntaxError(
+                f"RETURN {variable}.{prop} is not supported. RETURN {variable}.name, "
+                f"{variable}.id, or {variable} for the whole thought (id, name, label "
+                f"and typeId)."
+            )
+
+
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
@@ -169,6 +252,21 @@ def _check_unsupported(query: str) -> None:
 
 class BrainQuerySyntaxError(Exception):
     """Raised when a BrainQuery string cannot be parsed."""
+
+
+def _check_written(rel: RelPattern, what: str, example: str) -> None:
+    """A relationship that is written needs one relation type and a forward arrow."""
+    if rel.rel_types is None or len(rel.rel_types) != 1:
+        raise BrainQuerySyntaxError(
+            f"{what} requires exactly one relation type. "
+            f"Use {example} instead of a wildcard or union like --> or -[:CHILD|JUMP]->."
+        )
+    if rel.direction != "out":
+        raise BrainQuerySyntaxError(
+            f"{what} needs a forward arrow: write (a){example}(b), with the "
+            f"relationship pointing from source to target. Left (<-[]-) and "
+            f"undirected (-[]-) arrows are for MATCH only."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -196,8 +294,11 @@ class _BrainQueryTransformer(Transformer):
     def FIELD_NAME(self, token):  # noqa: N802
         return str(token).lower()
 
-    def property(self, value):
+    def name_property(self, value):
         return ("name", value)
+
+    def id_property(self, value):
+        return ("id", value)
 
     def property_map(self, *props):
         return dict(props)
@@ -223,33 +324,32 @@ class _BrainQueryTransformer(Transformer):
     def relation_types(self, *types):
         return list(types)
 
+    # A relationship is (rel_types, min_hops, max_hops, variable, direction);
+    # rel_types None is the wildcard.
+
+    def body_named(self, var_name, rel_types_list, hop_spec=(1, 1)):
+        return (rel_types_list, *hop_spec, var_name)
+
+    def body_typed(self, rel_types_list, hop_spec=(1, 1)):
+        return (rel_types_list, *hop_spec, None)
+
+    def body_hops(self, hop_spec):
+        return (None, *hop_spec, None)
+
+    def body_variable(self, var_name, hop_spec=(1, 1)):
+        return (None, *hop_spec, var_name)
+
     def rel_any_arrow(self):
-        return (None, 1, 1, None)
+        return (None, 1, 1, None, "out")
 
-    def rel_empty_bracket(self):
-        return (None, 1, 1, None)
+    def rel_out(self, body=(None, 1, 1, None)):
+        return (*body, "out")
 
-    def rel_typed(self, rel_types_list, hop_spec=None):
-        if hop_spec is None:
-            return (rel_types_list, 1, 1, None)
-        min_hops, max_hops = hop_spec
-        return (rel_types_list, min_hops, max_hops, None)
+    def rel_in(self, body=(None, 1, 1, None)):
+        return (*body, "in")
 
-    def rel_wildcard_hops(self, hop_spec):
-        min_hops, max_hops = hop_spec
-        return (None, min_hops, max_hops, None)
-
-    def rel_pattern_named(self, var_name, rel_types_list, hop_spec=None):
-        if hop_spec is None:
-            return (rel_types_list, 1, 1, var_name)
-        min_hops, max_hops = hop_spec
-        return (rel_types_list, min_hops, max_hops, var_name)
-
-    def rel_var_wildcard(self, var_name, hop_spec=None):
-        if hop_spec is None:
-            return (None, 1, 1, var_name)
-        min_hops, max_hops = hop_spec
-        return (None, min_hops, max_hops, var_name)
+    def rel_both(self, body=(None, 1, 1, None)):
+        return (*body, "both")
 
     def pattern(self, *args):
         if len(args) == 1:
@@ -284,8 +384,11 @@ class _BrainQueryTransformer(Transformer):
     def ends_with_op(self):
         return "ENDS WITH"
 
-    def similar_op(self):
+    def regex_op(self):
         return "=~"
+
+    def similar_op(self):
+        return "SIMILAR"
 
     def or_expr(self, *args):
         if len(args) == 1:
@@ -337,7 +440,15 @@ class _BrainQueryTransformer(Transformer):
         )
 
     def where_atom(self, variable, op, value):
+        if op == "=~":
+            try:
+                compile_name_regex(value)
+            except RegexError as e:
+                raise BrainQuerySyntaxError(str(e)) from e
         return WhereClause(variable=variable, field="name", operator=op, value=value)
+
+    def id_equals(self, variable, value):
+        return WhereClause(variable=variable, field="id", operator="=", value=value)
 
     def _normalize_set_property(self, token: str) -> str:
         canonical = QUERYABLE_PROPERTIES.get(token.lower())
@@ -396,22 +507,28 @@ class _BrainQueryTransformer(Transformer):
         rels = []
         seen_vars = set()
         match_variables: set[str] = set()
+        merge_variables: set[str] = set()
         rel_variables: dict[str, RelPattern] = {}
+        phase_variables = {"match": match_variables, "merge": merge_variables}
 
-        def process_patterns(patterns, *, is_match: bool = False):
+        def add_node(node: NodePattern, phase: str) -> None:
+            if node.variable not in seen_vars:
+                nodes.append(node)
+                seen_vars.add(node.variable)
+            if phase in phase_variables:
+                phase_variables[phase].add(node.variable)
+            if phase != "match" and "id" in node.properties:
+                raise BrainQuerySyntaxError(
+                    f"{phase.upper()} cannot set an id: TheBrain assigns ids. "
+                    f"MATCH the thought by id first, then use its variable."
+                )
+
+        def process_patterns(patterns, phase: str) -> None:
             for node_a, rel_info, node_b in patterns:
-                if node_a.variable not in seen_vars:
-                    nodes.append(node_a)
-                    seen_vars.add(node_a.variable)
-                if is_match:
-                    match_variables.add(node_a.variable)
+                add_node(node_a, phase)
                 if rel_info and node_b:
-                    if node_b.variable not in seen_vars:
-                        nodes.append(node_b)
-                        seen_vars.add(node_b.variable)
-                    if is_match:
-                        match_variables.add(node_b.variable)
-                    rel_types_val, min_hops, max_hops, rel_var = rel_info
+                    add_node(node_b, phase)
+                    rel_types_val, min_hops, max_hops, rel_var, direction = rel_info
                     rel = RelPattern(
                         rel_types=rel_types_val,
                         source=node_a.variable,
@@ -419,40 +536,19 @@ class _BrainQueryTransformer(Transformer):
                         min_hops=min_hops,
                         max_hops=max_hops,
                         variable=rel_var,
+                        direction=direction,
+                        phase=phase,
                     )
                     rels.append(rel)
                     if rel_var:
                         rel_variables[rel_var] = rel
-
-        merge_variables: set[str] = set()
 
         if match_patterns:
-            process_patterns(match_patterns, is_match=True)
+            process_patterns(match_patterns, "match")
         if merge_patterns:
-            for node_a, rel_info, node_b in merge_patterns:
-                if node_a.variable not in seen_vars:
-                    nodes.append(node_a)
-                    seen_vars.add(node_a.variable)
-                merge_variables.add(node_a.variable)
-                if rel_info and node_b:
-                    if node_b.variable not in seen_vars:
-                        nodes.append(node_b)
-                        seen_vars.add(node_b.variable)
-                    merge_variables.add(node_b.variable)
-                    rel_types_val, min_hops, max_hops, rel_var = rel_info
-                    rel = RelPattern(
-                        rel_types=rel_types_val,
-                        source=node_a.variable,
-                        target=node_b.variable,
-                        min_hops=min_hops,
-                        max_hops=max_hops,
-                        variable=rel_var,
-                    )
-                    rels.append(rel)
-                    if rel_var:
-                        rel_variables[rel_var] = rel
+            process_patterns(merge_patterns, "merge")
         if create_patterns:
-            process_patterns(create_patterns, is_match=False)
+            process_patterns(create_patterns, "create")
 
         # Validate hop bounds
         for rel in rels:
@@ -469,31 +565,18 @@ class _BrainQueryTransformer(Transformer):
                     f"Maximum hop depth is {MAX_HOP_DEPTH}, got {rel.max_hops}."
                 )
 
-        # Validate: CREATE/MERGE require exactly one explicit relation type
-        if action in ("create", "match_create"):
-            for rel in rels:
-                if rel.rel_types is None or len(rel.rel_types) != 1:
-                    raise BrainQuerySyntaxError(
-                        "CREATE requires exactly one relation type per relationship. "
-                        "Use -[:CHILD]-> instead of --> or -[:CHILD|JUMP]->."
-                    )
-        if action in ("merge", "match_merge"):
-            for rel in rels:
-                if rel.rel_types is None or len(rel.rel_types) != 1:
-                    raise BrainQuerySyntaxError(
-                        "MERGE requires exactly one relation type per relationship. "
-                        "Use -[:CHILD]-> instead of --> or -[:CHILD|JUMP]->."
-                    )
+        # Validate the relationships a query writes: exactly one explicit relation
+        # type, written forward. MATCH relationships only read and may be anything.
+        for rel in rels:
+            if rel.phase in ("create", "merge"):
+                _check_written(rel, rel.phase.upper(), "-[:CHILD]->")
         if action == "match_delete" and delete_cl:
-            # Only reject wildcard/union on rel variables that DELETE references
             for var in delete_cl.variables:
                 if var in rel_variables:
-                    rel = rel_variables[var]
-                    if rel.rel_types is None or len(rel.rel_types) != 1:
-                        raise BrainQuerySyntaxError(
-                            f"DELETE relationship variable '{var}' requires exactly one "
-                            f"relation type. Use -[{var}:CHILD]-> instead of wildcard/union."
-                        )
+                    _check_written(
+                        rel_variables[var], f"DELETE relationship variable '{var}'",
+                        f"-[{var}:CHILD]->",
+                    )
 
         return BrainQuery(
             action=action,
@@ -639,8 +722,12 @@ def parse(query: str) -> BrainQuery:
         tree = _parser.parse(query)
         return _transformer.transform(tree)
     except lark_exceptions.UnexpectedInput as e:
+        raise BrainQuerySyntaxError(_describe_syntax_error(query, e)) from e
+    except lark_exceptions.VisitError as e:
+        if isinstance(e.orig_exc, BrainQuerySyntaxError):
+            raise e.orig_exc from None
         raise BrainQuerySyntaxError(
-            f"Syntax error at position {e.pos_in_stream}: {e}\n"
+            f"Failed to parse query: {e.orig_exc}\n"
             f"See BRAINQUERY.md for supported syntax."
         ) from e
     except Exception as e:

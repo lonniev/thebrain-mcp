@@ -6,12 +6,15 @@ Never traverses down from Type uber-nodes to find matches.
 
 from __future__ import annotations
 
+import itertools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from thebrain_mcp.api.client import TheBrainAPI, TheBrainAPIError
-from thebrain_mcp.api.models import Link, Thought
+from thebrain_mcp.api.errors import TheBrainNotFoundError
+from thebrain_mcp.api.models import Link, Thought, ThoughtGraph
 from thebrain_mcp.brainquery.ir import (
     MAX_DELETE_BATCH,
     MAX_SET_BATCH,
@@ -32,6 +35,11 @@ from thebrain_mcp.brainquery.ir import (
     WhereXor,
     collect_variables,
 )
+from thebrain_mcp.brainquery.regex import (
+    MIN_LITERAL_LENGTH,
+    compile_name_regex,
+    fullmatch_names,
+)
 from thebrain_mcp.tools.idempotent import create_thought_once, find_named
 from thebrain_mcp.tools.morpher import retype_by_link
 from thebrain_mcp.tools.outcome import ACCEPTED_PENDING, CONFIRMED, has_fields, poll
@@ -46,7 +54,7 @@ _RELATION_MAP = {
     "SIBLING": 4,
 }
 
-# Reverse for graph traversal: relation int -> graph attribute name
+# Relation type -> the ThoughtGraph attribute that lists it
 _GRAPH_RELATION_ATTR = {
     "CHILD": "children",
     "PARENT": "parents",
@@ -54,19 +62,47 @@ _GRAPH_RELATION_ATTR = {
     "SIBLING": "siblings",
 }
 
+# Read against the arrow: a's child is b exactly when b's parent is a.
+_REVERSED = {"CHILD": "PARENT", "PARENT": "CHILD", "JUMP": "JUMP", "SIBLING": "SIBLING"}
+
 # Forward wildcard: all types except PARENT (which goes upward)
-_FORWARD_ATTRS = ["children", "jumps", "siblings"]
+_FORWARD_TYPES = ["CHILD", "JUMP", "SIBLING"]
+
+# A top-level =~ searches thought names for its literal, then applies the regex.
+REGEX_SEARCH_LIMIT = 200
+
+# Paired rows are a product across patterns; past this many they are cut short.
+MAX_ROWS = 500
+
+INDEX_WARNING = (
+    "=~ found its candidates through TheBrain's name search index, which can be "
+    "incomplete on large brains (TheBrainTech/thebrain-api-quickstart-python#1): "
+    "an empty or short result does not prove a thought is absent. Match by id, or "
+    "traverse from a known thought, to be sure."
+)
 
 
-def _get_traversal_attrs(rel_types: list[str] | None) -> list[str]:
-    """Get graph attribute names to traverse for given relation types.
+def _traversal_attrs(rel: RelPattern) -> list[str]:
+    """ThoughtGraph attributes a relationship pattern reads, honouring its arrow.
 
-    None (wildcard) → forward traversal: children, jumps, siblings.
-    Explicit list → union of specified types.
+    The wildcard is CHILD|JUMP|SIBLING. A left arrow reads each type reversed
+    (CHILD as PARENT and back; JUMP and SIBLING are symmetric); an undirected
+    one reads both ways.
     """
-    if rel_types is None:
-        return _FORWARD_ATTRS
-    return [_GRAPH_RELATION_ATTR[rt] for rt in rel_types if rt in _GRAPH_RELATION_ATTR]
+    types = rel.rel_types or _FORWARD_TYPES
+    if rel.direction == "in":
+        types = [_REVERSED[t] for t in types]
+    elif rel.direction == "both":
+        types = [*types, *(_REVERSED[t] for t in types)]
+    return list(dict.fromkeys(_GRAPH_RELATION_ATTR[t] for t in types))
+
+
+def _dedupe(thoughts: list[Thought]) -> list[Thought]:
+    """Thoughts in first-seen order, each once."""
+    first: dict[str, Thought] = {}
+    for thought in thoughts:
+        first.setdefault(thought.id, thought)
+    return list(first.values())
 
 
 # ---------------------------------------------------------------------------
@@ -80,8 +116,11 @@ class ResolvedThought:
 
     id: str
     name: str
-    label: str | None = None  # type name
+    label: str | None = None  # the thought's label (subtitle)
     type_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "label": self.label, "typeId": self.type_id}
 
 
 @dataclass
@@ -91,9 +130,13 @@ class QueryResult:
     success: bool
     action: str
     results: dict[str, list[ResolvedThought]] = field(default_factory=dict)
+    # One row per matched path, binding each returned variable; None when the
+    # MATCH has no relationships to pair.
+    rows: list[dict[str, ResolvedThought]] | None = None
     created: list[dict[str, Any]] = field(default_factory=list)
     deleted: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dict."""
@@ -103,23 +146,26 @@ class QueryResult:
         }
         if self.results:
             out["results"] = {
-                var: [
-                    {"id": t.id, "name": t.name, "label": t.label, "typeId": t.type_id}
-                    for t in thoughts
-                ]
+                var: [t.to_dict() for t in thoughts]
                 for var, thoughts in self.results.items()
             }
+        if self.rows is not None:
+            out["rows"] = [
+                {var: t.to_dict() for var, t in row.items()} for row in self.rows
+            ]
         if self.created:
             out["created"] = self.created
         if self.deleted:
             out["deleted"] = self.deleted
         if self.errors:
             out["errors"] = self.errors
+        if self.warnings:
+            out["warnings"] = self.warnings
         return out
 
 
 # ---------------------------------------------------------------------------
-# Type cache (per-execution, lazy)
+# Per-execution state
 # ---------------------------------------------------------------------------
 
 
@@ -143,6 +189,37 @@ class _TypeCache:
         return self._types.get(type_name)
 
 
+@dataclass
+class _Context:
+    """What one query execution shares: the API, caches, and warnings to report."""
+
+    api: TheBrainAPI
+    brain_id: str
+    types: _TypeCache
+    warnings: list[str] = field(default_factory=list)
+    _graphs: dict[tuple[str, bool], ThoughtGraph | None] = field(default_factory=dict)
+
+    @classmethod
+    def start(cls, api: TheBrainAPI, brain_id: str) -> _Context:
+        return cls(api=api, brain_id=brain_id, types=_TypeCache(api, brain_id))
+
+    def warn(self, message: str) -> None:
+        if message not in self.warnings:
+            self.warnings.append(message)
+
+    async def graph(self, thought_id: str, *, siblings: bool) -> ThoughtGraph | None:
+        """A thought's graph, read once per execution; None when TheBrain refuses it."""
+        key = (thought_id, siblings)
+        if key not in self._graphs:
+            try:
+                self._graphs[key] = await self.api.get_thought_graph(
+                    self.brain_id, thought_id, include_siblings=siblings
+                )
+            except TheBrainAPIError:
+                self._graphs[key] = None
+        return self._graphs[key]
+
+
 # ---------------------------------------------------------------------------
 # Node resolution (name-first strategy)
 # ---------------------------------------------------------------------------
@@ -158,12 +235,23 @@ async def _resolve_exact(
     return []
 
 
-async def _resolve_by_search(
-    api: TheBrainAPI, brain_id: str, query: str, max_results: int = 30
-) -> list[Thought]:
-    """Resolve thoughts via search API."""
+async def _resolve_by_id(ctx: _Context, thought_id: str) -> list[Thought]:
+    """Resolve the thought with this id; a missing one is an error, not a miss."""
     try:
-        results = await api.search_thoughts(brain_id, query, max_results=max_results)
+        return [await ctx.api.get_thought(ctx.brain_id, thought_id)]
+    except TheBrainNotFoundError:
+        raise ValueError(f"No thought has id '{thought_id}' in this brain.") from None
+
+
+async def _resolve_by_search(
+    api: TheBrainAPI, brain_id: str, query: str, max_results: int = 30,
+    *, names_only: bool = True,
+) -> list[Thought]:
+    """Resolve thoughts via search API (thought names only, unless asked)."""
+    try:
+        results = await api.search_thoughts(
+            brain_id, query, max_results=max_results, only_search_thought_names=names_only
+        )
         thoughts = []
         for r in results:
             if r.source_thought:
@@ -176,8 +264,9 @@ async def _resolve_by_search(
 async def _resolve_similar(
     api: TheBrainAPI, brain_id: str, name: str
 ) -> list[Thought]:
-    """Resolve thoughts by similarity: exact name first, then search fallback.
+    """Resolve thoughts by similarity (SIMILAR): exact name first, then search fallback.
 
+    The fallback searches note content as well as names, as it always has.
     Results are ranked by similarity — shorter, closer matches first.
     """
     # Step 1: exact name lookup (cheap)
@@ -186,7 +275,7 @@ async def _resolve_similar(
         return [thought]
 
     # Step 2: search fallback
-    candidates = await _resolve_by_search(api, brain_id, name, max_results=10)
+    candidates = await _resolve_by_search(api, brain_id, name, max_results=10, names_only=False)
 
     # Rank by similarity: prefer shorter names and those containing the query
     name_lower = name.lower()
@@ -204,15 +293,41 @@ async def _resolve_similar(
     return candidates
 
 
+async def _resolve_regex(ctx: _Context, clause: WhereClause) -> list[Thought]:
+    """Resolve a top-level =~: search names for its literal, then apply the regex."""
+    regex = compile_name_regex(clause.value)
+    if not regex.search_terms:
+        raise ValueError(
+            f"=~ \"{clause.value}\" has no literal text to search for. TheBrain has no "
+            f"regex index, so a =~ that starts a MATCH needs at least "
+            f"{MIN_LITERAL_LENGTH} literal characters every match contains, such as "
+            f"\".*Walsh\" or \"^Graph.*\" (one per alternative of a|b). Add literal "
+            f"text, or traverse from a known thought: "
+            f"MATCH (p {{name: \"…\"}})-->(m) WHERE m.name =~ \"{clause.value}\"."
+        )
+    candidates: list[Thought] = []
+    for term in regex.search_terms:
+        found = await _resolve_by_search(
+            ctx.api, ctx.brain_id, term, max_results=REGEX_SEARCH_LIMIT
+        )
+        if len(found) >= REGEX_SEARCH_LIMIT:
+            ctx.warn(
+                f"The name search for \"{term}\" hit its {REGEX_SEARCH_LIMIT}-result "
+                f"limit, so some matches may be missing. Put a longer literal in "
+                f"the pattern."
+            )
+        candidates.extend(found)
+    ctx.warn(INDEX_WARNING)
+    return await _filter_clause(_dedupe(candidates), clause)
+
+
 async def _filter_by_type(
-    api: TheBrainAPI,
-    brain_id: str,
+    ctx: _Context,
     candidates: list[Thought],
-    type_cache: _TypeCache,
     type_name: str,
 ) -> list[Thought]:
     """Filter candidates by type, fetching full thought details if needed."""
-    type_id = await type_cache.resolve(type_name)
+    type_id = await ctx.types.resolve(type_name)
     if type_id is None:
         return []  # Unknown type
 
@@ -226,14 +341,13 @@ async def _filter_by_type(
 
         # Otherwise fetch full thought to check type
         try:
-            full = await api.get_thought(brain_id, candidate.id)
+            full = await ctx.api.get_thought(ctx.brain_id, candidate.id)
             if full.type_id == type_id:
                 filtered.append(full)
         except TheBrainAPIError:
             continue
 
     return filtered
-
 
 # ---------------------------------------------------------------------------
 # Compound WHERE helpers
@@ -340,49 +454,54 @@ def _check_existence(thought: Thought, cond: ExistenceCondition) -> bool:
     return is_null  # IS NULL
 
 
-def _matches_clause(thought: Thought, clause: WhereClause) -> bool:
-    """In-memory match of a thought against a single WHERE clause."""
-    if clause.field != "name":
-        return False
-    name = thought.name
-    val = clause.value
-    op = clause.operator
-    if op == "=":
-        return name == val
-    val_lower = val.lower()
-    name_lower = name.lower()
-    if op == "CONTAINS":
-        return val_lower in name_lower
-    if op == "STARTS WITH":
-        return name_lower.startswith(val_lower)
-    if op == "ENDS WITH":
-        return name_lower.endswith(val_lower)
-    if op == "=~":
-        return val_lower in name_lower
-    return False
 
 
-def _apply_filter(candidates: list[Thought], expr: WhereExpression) -> list[Thought]:
+# Case-insensitive name tests; SIMILAR, used as a filter, is a substring test.
+_NAME_TESTS: dict[str, Callable[[str, str], bool]] = {
+    "CONTAINS": lambda name, val: val.lower() in name.lower(),
+    "STARTS WITH": lambda name, val: name.lower().startswith(val.lower()),
+    "ENDS WITH": lambda name, val: name.lower().endswith(val.lower()),
+    "SIMILAR": lambda name, val: val.lower() in name.lower(),
+}
+
+
+async def _filter_clause(candidates: list[Thought], clause: WhereClause) -> list[Thought]:
+    """The candidates a single WHERE clause keeps — the one matcher for every clause."""
+    if clause.field == "id":
+        wanted = clause.value.lower()
+        return [t for t in candidates if t.id.lower() == wanted]
+    if clause.operator == "=":
+        return [t for t in candidates if t.name == clause.value]
+    if clause.operator == "=~":
+        verdicts = await fullmatch_names(
+            compile_name_regex(clause.value), [t.name for t in candidates]
+        )
+        return [t for t, keep in zip(candidates, verdicts, strict=True) if keep]
+    test = _NAME_TESTS[clause.operator]
+    return [t for t in candidates if test(t.name, clause.value)]
+
+
+async def _apply_filter(candidates: list[Thought], expr: WhereExpression) -> list[Thought]:
     """In-memory filtering of candidates against a compound WHERE expression."""
     if isinstance(expr, ExistenceCondition):
         return [t for t in candidates if _check_existence(t, expr)]
     if isinstance(expr, WhereClause):
-        return [t for t in candidates if _matches_clause(t, expr)]
+        return await _filter_clause(candidates, expr)
     if isinstance(expr, WhereNot):
-        excluded = _apply_filter(candidates, expr.operand)
+        excluded = await _apply_filter(candidates, expr.operand)
         excluded_ids = {t.id for t in excluded}
         return [t for t in candidates if t.id not in excluded_ids]
     if isinstance(expr, WhereAnd):
         result = candidates
         for op in expr.operands:
-            result = _apply_filter(result, op)
+            result = await _apply_filter(result, op)
         return result
     if isinstance(expr, WhereXor):
         # Symmetric difference: in exactly one branch but not both
         branch_sets: list[set[str]] = []
         branch_thoughts: dict[str, Thought] = {}
         for op in expr.operands:
-            matched = _apply_filter(candidates, op)
+            matched = await _apply_filter(candidates, op)
             branch_sets.append({t.id for t in matched})
             for t in matched:
                 branch_thoughts[t.id] = t
@@ -398,7 +517,7 @@ def _apply_filter(candidates: list[Thought], expr: WhereExpression) -> list[Thou
         seen: set[str] = set()
         result: list[Thought] = []
         for op in expr.operands:
-            for t in _apply_filter(candidates, op):
+            for t in await _apply_filter(candidates, op):
                 if t.id not in seen:
                     result.append(t)
                     seen.add(t.id)
@@ -406,26 +525,20 @@ def _apply_filter(candidates: list[Thought], expr: WhereExpression) -> list[Thou
     return candidates
 
 
-async def _resolve_single_clause(
-    api: TheBrainAPI, brain_id: str, clause: WhereClause,
-) -> list[Thought]:
+async def _resolve_single_clause(ctx: _Context, clause: WhereClause) -> list[Thought]:
     """Resolve a single WHERE clause to thoughts via the API."""
+    if clause.field == "id":
+        return await _resolve_by_id(ctx, clause.value)
     op = clause.operator
-    val = clause.value
     if op == "=":
-        return await _resolve_exact(api, brain_id, val)
+        return await _resolve_exact(ctx.api, ctx.brain_id, clause.value)
+    if op == "SIMILAR":
+        return await _resolve_similar(ctx.api, ctx.brain_id, clause.value)
     if op == "=~":
-        return await _resolve_similar(api, brain_id, val)
-    if op in ("CONTAINS", "STARTS WITH", "ENDS WITH"):
-        candidates = await _resolve_by_search(api, brain_id, val)
-        val_lower = val.lower()
-        if op == "CONTAINS":
-            return [t for t in candidates if val_lower in t.name.lower()]
-        if op == "STARTS WITH":
-            return [t for t in candidates if t.name.lower().startswith(val_lower)]
-        if op == "ENDS WITH":
-            return [t for t in candidates if t.name.lower().endswith(val_lower)]
-    return []
+        return await _resolve_regex(ctx, clause)
+    candidates = await _resolve_by_search(ctx.api, ctx.brain_id, clause.value)
+    return await _filter_clause(candidates, clause)
+
 
 
 def _has_positive_clause(expr: WhereExpression) -> bool:
@@ -444,12 +557,11 @@ def _has_positive_clause(expr: WhereExpression) -> bool:
     return False
 
 
-async def _evaluate_where(
-    api: TheBrainAPI, brain_id: str, expr: WhereExpression,
-) -> list[Thought]:
+
+async def _evaluate_where(ctx: _Context, expr: WhereExpression) -> list[Thought]:
     """Recursively evaluate a compound WHERE expression against the API."""
     if isinstance(expr, WhereClause):
-        return await _resolve_single_clause(api, brain_id, expr)
+        return await _resolve_single_clause(ctx, expr)
     if isinstance(expr, ExistenceCondition):
         # Existence checks can't drive a search on their own — they need
         # a candidate set from a chain traversal or a sibling positive clause.
@@ -470,17 +582,17 @@ async def _evaluate_where(
         seen: set[str] = set()
         result: list[Thought] = []
         for op in expr.operands:
-            for t in await _evaluate_where(api, brain_id, op):
+            for t in await _evaluate_where(ctx, op):
                 if t.id not in seen:
                     result.append(t)
                     seen.add(t.id)
         return result
     if isinstance(expr, WhereXor):
-        # Symmetric difference: evaluate each branch, keep results in exactly one
+        # Symmetric difference via API: evaluate each branch independently
         branch_sets: list[set[str]] = []
         branch_thoughts: dict[str, Thought] = {}
         for op in expr.operands:
-            matched = await _evaluate_where(api, brain_id, op)
+            matched = await _evaluate_where(ctx, op)
             branch_sets.append({t.id for t in matched})
             for t in matched:
                 branch_thoughts[t.id] = t
@@ -505,7 +617,7 @@ async def _evaluate_where(
         # Evaluate positive operands and intersect
         sets: list[list[Thought]] = []
         for op in positive_ops:
-            sets.append(await _evaluate_where(api, brain_id, op))
+            sets.append(await _evaluate_where(ctx, op))
         if not sets:
             return []
         common_ids = set.intersection(*(set(t.id for t in s) for s in sets))
@@ -513,43 +625,51 @@ async def _evaluate_where(
 
         # Apply NOT operands as post-filters
         for not_op in not_ops:
-            candidates = _apply_filter(candidates, not_op)
+            candidates = await _apply_filter(candidates, not_op)
 
         return candidates
     return []
 
 
 async def _resolve_node(
-    api: TheBrainAPI,
-    brain_id: str,
+    ctx: _Context,
     node: NodePattern,
     var_where: WhereExpression | None,
-    type_cache: _TypeCache,
 ) -> list[Thought]:
     """Resolve a node pattern to concrete thoughts.
 
     Dispatch by operator:
+    - {id: "…"} or WHERE n.id = → get_thought by id (missing id is an error)
     - {name: "value"} or WHERE = → strict exact match (no fallback)
-    - WHERE CONTAINS  → search + substring filter
-    - WHERE STARTS WITH → search + prefix filter
-    - WHERE ENDS WITH → search + suffix filter
-    - WHERE =~ → similarity (exact → search → rank)
+    - WHERE CONTAINS  → name search + substring filter
+    - WHERE STARTS WITH → name search + prefix filter
+    - WHERE ENDS WITH → name search + suffix filter
+    - WHERE =~ → name search for the regex's literal + full-match filter
+    - WHERE SIMILAR → similarity (exact → search → rank)
     - Type label only → resolve the type thought itself
     """
+    by_id = node.properties.get("id")
     name_exact = node.properties.get("name")
     candidates: list[Thought] = []
 
-    if var_where:
-        candidates = await _evaluate_where(api, brain_id, var_where)
+    if by_id:
+        # An id names one thought; name and WHERE then only confirm it.
+        candidates = await _resolve_by_id(ctx, by_id)
+        if name_exact:
+            candidates = [t for t in candidates if t.name == name_exact]
+        if var_where:
+            candidates = await _apply_filter(candidates, var_where)
+    elif var_where:
+        candidates = await _evaluate_where(ctx, var_where)
     elif name_exact:
         # Inline property {name: "value"} → strict exact match
-        candidates = await _resolve_exact(api, brain_id, name_exact)
+        candidates = await _resolve_exact(ctx.api, ctx.brain_id, name_exact)
     elif node.label:
         # Type-only query: return the type thought itself as anchor
-        type_id = await type_cache.resolve(node.label)
+        type_id = await ctx.types.resolve(node.label)
         if type_id:
             try:
-                type_thought = await api.get_thought(brain_id, type_id)
+                type_thought = await ctx.api.get_thought(ctx.brain_id, type_id)
                 return [type_thought]
             except TheBrainAPIError:
                 pass
@@ -560,7 +680,7 @@ async def _resolve_node(
 
     # Lazy type filtering (only if candidates AND type label)
     if node.label and candidates:
-        candidates = await _filter_by_type(api, brain_id, candidates, type_cache, node.label)
+        candidates = await _filter_by_type(ctx, candidates, node.label)
 
     return candidates
 
@@ -570,77 +690,46 @@ async def _resolve_node(
 # ---------------------------------------------------------------------------
 
 
-async def _traverse_relationship(
-    api: TheBrainAPI,
-    brain_id: str,
-    source_thoughts: list[Thought],
-    rel: RelPattern,
-) -> list[Thought]:
-    """Traverse a relationship from resolved source thoughts."""
-    attrs = _get_traversal_attrs(rel.rel_types)
-    if not attrs:
+async def _neighbours(ctx: _Context, thought_id: str, attrs: list[str]) -> list[Thought]:
+    """Thoughts related to *thought_id* through any of the graph *attrs*."""
+    graph = await ctx.graph(thought_id, siblings="siblings" in attrs)
+    if graph is None:
         return []
-
-    results: list[Thought] = []
-    seen_ids: set[str] = set()
-
-    for source in source_thoughts:
-        try:
-            graph = await api.get_thought_graph(brain_id, source.id)
-            for attr in attrs:
-                related = getattr(graph, attr, None) or []
-                for t in related:
-                    if t.id not in seen_ids:
-                        results.append(t)
-                        seen_ids.add(t.id)
-        except TheBrainAPIError:
-            continue
-
-    return results
+    return _dedupe([t for attr in attrs for t in getattr(graph, attr, None) or []])
 
 
-async def _traverse_variable_length(
-    api: TheBrainAPI,
-    brain_id: str,
-    source_thoughts: list[Thought],
-    rel: RelPattern,
+async def _reach(
+    ctx: _Context, source: Thought, rel: RelPattern, path: set[str]
 ) -> list[Thought]:
-    """Traverse a variable-length path using BFS with depth tracking.
+    """Thoughts *rel* reaches from *source*, breadth first, never revisiting *path*.
 
-    Expands from source_thoughts up to rel.max_hops levels deep.
-    Returns thoughts reachable at depths between min_hops and max_hops.
-    Deduplicates by thought ID to handle cycles.
+    Reports thoughts first reached between rel.min_hops and rel.max_hops away;
+    a single hop is min = max = 1. *path* holds the thoughts already bound on
+    this row, so a pattern never returns to its own start.
     """
-    attrs = _get_traversal_attrs(rel.rel_types)
-    if not attrs:
-        return []
-
-    visited: set[str] = {t.id for t in source_thoughts}
-    frontier: list[Thought] = list(source_thoughts)
-    results: list[Thought] = []
-    result_ids: set[str] = set()
-
+    attrs = _traversal_attrs(rel)
+    visited = {source.id, *path}
+    frontier = [source]
+    reached: list[Thought] = []
     for depth in range(1, rel.max_hops + 1):
         next_frontier: list[Thought] = []
-        for source in frontier:
-            try:
-                graph = await api.get_thought_graph(brain_id, source.id)
-                for attr in attrs:
-                    related = getattr(graph, attr, None) or []
-                    for t in related:
-                        if t.id not in visited:
-                            visited.add(t.id)
-                            next_frontier.append(t)
-                            if depth >= rel.min_hops and t.id not in result_ids:
-                                results.append(t)
-                                result_ids.add(t.id)
-            except TheBrainAPIError:
-                continue
+        for thought in frontier:
+            for t in await _neighbours(ctx, thought.id, attrs):
+                if t.id in visited:
+                    continue
+                visited.add(t.id)
+                next_frontier.append(t)
+                if depth >= rel.min_hops:
+                    reached.append(t)
         frontier = next_frontier
         if not frontier:
             break
+    return reached
 
-    return results
+
+async def _connected(ctx: _Context, source: Thought, rel: RelPattern, target: Thought) -> bool:
+    """Whether *rel* leads from *source* to an already bound *target*."""
+    return any(t.id == target.id for t in await _reach(ctx, source, rel, set()))
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +741,7 @@ def _thought_to_resolved(thought: Thought) -> ResolvedThought:
     return ResolvedThought(
         id=thought.id,
         name=thought.name,
+        label=thought.label,
         type_id=thought.type_id,
     )
 
@@ -666,6 +756,19 @@ def _format_return(
 
     requested_vars = {rf.variable for rf in return_fields}
     return {var: thoughts for var, thoughts in resolved.items() if var in requested_vars}
+
+
+def _format_rows(
+    return_fields: list[ReturnField], rows: list[dict[str, Thought]]
+) -> list[dict[str, ResolvedThought]]:
+    """Rows narrowed to the returned variables, each distinct row once."""
+    requested = {rf.variable for rf in return_fields}
+    formatted: dict[tuple[tuple[str, str], ...], dict[str, ResolvedThought]] = {}
+    for row in rows:
+        kept = {var: t for var, t in row.items() if not requested or var in requested}
+        key = tuple(sorted((var, t.id) for var, t in kept.items()))
+        formatted.setdefault(key, {var: _thought_to_resolved(t) for var, t in kept.items()})
+    return list(formatted.values())
 
 
 # ---------------------------------------------------------------------------
@@ -686,32 +789,34 @@ async def execute(
         query: Parsed BrainQuery IR
 
     Returns:
-        QueryResult with resolved thoughts and/or created items
+        QueryResult with matched/created entities
     """
-    type_cache = _TypeCache(api, brain_id)
+    ctx = _Context.start(api, brain_id)
     resolved: dict[str, list[Thought]] = {}
+    rows: list[dict[str, Thought]] | None = None
     result = QueryResult(success=True, action=query.action)
 
     try:
         if query.action == "match":
-            await _execute_match(api, brain_id, query, type_cache, resolved)
+            rows = await _execute_match(ctx, query, resolved)
             if query.set_clause:
                 await _execute_set(
-                    api, brain_id, query.set_clause, type_cache, resolved, result
+                    api, brain_id, query.set_clause, ctx.types, resolved, result
                 )
         elif query.action == "create":
-            await _execute_create(api, brain_id, query, type_cache, resolved, result)
+            await _execute_create(api, brain_id, query, ctx.types, resolved, result)
         elif query.action == "match_create":
-            await _execute_match(api, brain_id, query, type_cache, resolved)
-            await _execute_create(api, brain_id, query, type_cache, resolved, result)
+            rows = await _execute_match(ctx, query, resolved)
+            await _execute_create(api, brain_id, query, ctx.types, resolved, result)
         elif query.action in ("merge", "match_merge"):
-            await _execute_merge(api, brain_id, query, type_cache, resolved, result)
+            rows = await _execute_merge(ctx, query, resolved, result)
         elif query.action == "match_delete":
-            await _execute_match(api, brain_id, query, type_cache, resolved)
-            await _execute_delete(api, brain_id, query, type_cache, resolved, result)
+            rows = await _execute_match(ctx, query, resolved)
+            await _execute_delete(api, brain_id, query, ctx.types, resolved, result)
     except Exception as e:
         result.success = False
         result.errors.append(str(e))
+        result.warnings = ctx.warnings
         return result
 
     # Convert Thought objects to ResolvedThought for output
@@ -721,32 +826,67 @@ async def execute(
     }
 
     result.results = _format_return(query.return_fields, resolved_output)
+    if rows is not None:
+        result.rows = _format_rows(query.return_fields, rows)
+    result.warnings = ctx.warnings
     return result
 
 
+def _components(variables: list[str], rels: list[RelPattern]) -> list[list[str]]:
+    """Group pattern variables into connected patterns, in first-seen order."""
+    group = {var: {var} for var in variables}
+    for rel in rels:
+        merged = group[rel.source] | group[rel.target]
+        for var in merged:
+            group[var] = merged
+    seen: list[set[str]] = []
+    for var in variables:
+        if group[var] not in seen:
+            seen.append(group[var])
+    return [[var for var in variables if var in members] for members in seen]
+
+
+def _product(ctx: _Context, parts: list[list[dict[str, Thought]]]) -> list[dict[str, Thought]]:
+    """Every combination of one row from each part, cut at MAX_ROWS."""
+    rows: list[dict[str, Thought]] = []
+    for combo in itertools.product(*parts):
+        if len(rows) == MAX_ROWS:
+            ctx.warn(f"Only the first {MAX_ROWS} rows are returned; narrow the MATCH.")
+            break
+        rows.append({var: t for row in combo for var, t in row.items()})
+    return rows
+
+
 async def _execute_match(
-    api: TheBrainAPI,
-    brain_id: str,
+    ctx: _Context,
     query: BrainQuery,
-    type_cache: _TypeCache,
     resolved: dict[str, list[Thought]],
-) -> None:
-    """Execute the MATCH portion of a query."""
+) -> list[dict[str, Thought]] | None:
+    """Execute the MATCH portion of a query.
+
+    Fills *resolved* with each variable's thoughts and returns one row per
+    matched path (None when the MATCH has no relationships). A variable's list
+    keeps the thoughts found where it is bound; the rows pair them up.
+    """
     # Validate compound WHERE up front
     _validate_where_expr(query.where_expr)
 
     # Decompose WHERE into per-variable subtrees
     var_wheres = _where_for_variables(query.where_expr)
 
-    # For match_create queries, only resolve MATCH-phase variables.
-    # CREATE-only variables are handled by _execute_create.
-    match_vars = query.match_variables if query.action in ("match_create", "match_merge") else None
+    # Only MATCH relationships are read here; CREATE and MERGE ones are written later.
+    rels = [r for r in query.relationships if r.phase == "match"]
+    match_nodes = [
+        n for n in query.nodes
+        if query.action not in ("match_create", "match_merge")
+        or n.variable in query.match_variables
+    ]
 
     # Determine which target vars can be resolved via traversal vs need direct resolution.
-    # A target var needs direct resolution if it has its own name/label/where constraints.
-    target_vars = {r.target for r in query.relationships}
+    # A target var needs direct resolution if it has its own name/id/label/where constraints.
+    target_vars = {r.target for r in rels}
     has_own_criteria = set()
-    for node in query.nodes:
+    for node in match_nodes:
         if node.properties:
             has_own_criteria.add(node.variable)
         elif node.label and node.variable not in target_vars:
@@ -766,70 +906,105 @@ async def _execute_match(
     for var in list(has_own_criteria & target_vars):
         var_where = var_wheres.get(var)
         if var_where and not _has_positive_clause(var_where):
-            node = next((n for n in query.nodes if n.variable == var), None)
+            node = next((n for n in match_nodes if n.variable == var), None)
             if node and not node.properties:
                 has_own_criteria.discard(var)
 
-    # Targets that have their own criteria get resolved directly, not via traversal
-    skip_vars = target_vars - has_own_criteria
-
-    for node in query.nodes:
-        if match_vars is not None and node.variable not in match_vars:
-            continue  # CREATE-only variable, skip in MATCH phase
-        if node.variable in skip_vars:
+    # Targets that have their own criteria get resolved directly, then kept only
+    # where a relationship reaches them.
+    direct: dict[str, list[Thought]] = {}
+    for node in match_nodes:
+        if node.variable in target_vars - has_own_criteria:
             continue  # Will be resolved via relationship traversal
-        if node.variable in resolved:
-            continue  # Already resolved
+        direct[node.variable] = await _resolve_node(ctx, node, var_wheres.get(node.variable))
+        resolved[node.variable] = direct[node.variable]
 
-        thoughts = await _resolve_node(
-            api, brain_id, node, var_wheres.get(node.variable), type_cache
+    if not rels:
+        return None
+
+    nodes = {n.variable: n for n in match_nodes}
+    parts = []
+    for variables in _components([n.variable for n in match_nodes], rels):
+        part_rels = [r for r in rels if r.source in variables]
+        parts.append(
+            await _match_pattern(ctx, variables, part_rels, nodes, direct, var_wheres, resolved)
         )
-        resolved[node.variable] = thoughts
+    return _product(ctx, parts)
 
-    # Then traverse relationships (only if target isn't already resolved
-    # and is a MATCH-phase variable)
-    for rel in query.relationships:
-        if rel.target in resolved:
-            continue  # Target already resolved directly — don't overwrite
-        if match_vars is not None and rel.target not in match_vars:
-            continue  # CREATE-phase relationship, skip in MATCH
 
-        source_thoughts = resolved.get(rel.source, [])
-        if not source_thoughts:
-            resolved[rel.target] = []
+async def _match_pattern(
+    ctx: _Context,
+    variables: list[str],
+    rels: list[RelPattern],
+    nodes: dict[str, NodePattern],
+    direct: dict[str, list[Thought]],
+    var_wheres: dict[str, WhereExpression],
+    resolved: dict[str, list[Thought]],
+) -> list[dict[str, Thought]]:
+    """Rows for one connected pattern, binding its traversal targets into *resolved*."""
+    rows: list[dict[str, Thought]] = [{}]
+    bound: set[str] = set()
+
+    def bind(var: str) -> None:
+        nonlocal rows
+        rows = [{**row, var: t} for row in rows for t in direct.get(var, [])]
+        bound.add(var)
+
+    pending = list(rels)
+    while pending:
+        # Walk from what is bound; else start where a thought was resolved directly.
+        rel = next((r for r in pending if r.source in bound), None) or next(
+            (r for r in pending if r.source in direct), pending[0]
+        )
+        pending.remove(rel)
+        if rel.source not in bound:
+            bind(rel.source)
+
+        if rel.target in bound:
+            # The pattern closes a cycle onto a variable it already bound.
+            rows = [row for row in rows
+                    if await _connected(ctx, row[rel.source], rel, row[rel.target])]
             continue
 
-        # Find the target node pattern for type filtering
-        target_node = next(
-            (n for n in query.nodes if n.variable == rel.target), None
+        reached = [
+            (row, await _reach(ctx, row[rel.source], rel, {t.id for t in row.values()}))
+            for row in rows
+        ]
+        kept = await _filter_target(
+            ctx, _dedupe([t for _, found in reached for t in found]),
+            nodes.get(rel.target), var_wheres.get(rel.target),
         )
+        if rel.target in direct:
+            direct_ids = {t.id for t in direct[rel.target]}
+            kept = [t for t in kept if t.id in direct_ids]
+        kept_ids = {t.id for t in kept}
+        rows = [{**row, rel.target: t} for row, found in reached for t in found
+                if t.id in kept_ids]
+        resolved[rel.target] = kept
+        bound.add(rel.target)
 
-        if rel.is_variable_length:
-            traversed = await _traverse_variable_length(
-                api, brain_id, source_thoughts, rel
-            )
-        else:
-            traversed = await _traverse_relationship(
-                api, brain_id, source_thoughts, rel
-            )
+    for var in variables:
+        if var not in bound:
+            bind(var)
+    return rows
 
-        # Apply target node's type filter if present
-        if target_node and target_node.label and traversed:
-            traversed = await _filter_by_type(
-                api, brain_id, traversed, type_cache, target_node.label
-            )
 
-        # Apply target node's name filter if present
-        if target_node and target_node.properties.get("name") and traversed:
-            name = target_node.properties["name"]
-            traversed = [t for t in traversed if t.name == name]
+async def _filter_target(
+    ctx: _Context,
+    traversed: list[Thought],
+    target_node: NodePattern | None,
+    target_where: WhereExpression | None,
+) -> list[Thought]:
+    """Apply a traversal target's type label and WHERE.
 
-        # Apply target's WHERE constraint if present
-        target_where = var_wheres.get(rel.target)
-        if target_where and traversed:
-            traversed = _apply_filter(traversed, target_where)
-
-        resolved[rel.target] = traversed
+    A target with a name or id property was resolved directly, and is kept
+    where the traversal reaches it (see _execute_match).
+    """
+    if target_node and target_node.label and traversed:
+        traversed = await _filter_by_type(ctx, traversed, target_node.label)
+    if target_where and traversed:
+        traversed = await _apply_filter(traversed, target_where)
+    return traversed
 
 
 async def _execute_create(
@@ -842,6 +1017,8 @@ async def _execute_create(
 ) -> None:
     """Execute the CREATE portion of a query."""
     for rel in query.relationships:
+        if rel.phase != "create":
+            continue  # MATCH relationships were read, not written
         source_thoughts = resolved.get(rel.source, [])
         target_node = next(
             (n for n in query.nodes if n.variable == rel.target), None
@@ -1078,6 +1255,8 @@ def _merge_anchor(
 ) -> tuple[str | None, int]:
     """A resolved thought the MERGE pattern links *variable* to, and how *variable* relates to it."""
     for rel in query.relationships:
+        if rel.phase != "merge":
+            continue
         relation = _RELATION_MAP.get(rel.rel_types[0], 1)
         if rel.target == variable and resolved.get(rel.source):
             return resolved[rel.source][0].id, relation
@@ -1087,19 +1266,22 @@ def _merge_anchor(
 
 
 async def _execute_merge(
-    api: TheBrainAPI,
-    brain_id: str,
+    ctx: _Context,
     query: BrainQuery,
-    type_cache: _TypeCache,
     resolved: dict[str, list[Thought]],
     result: QueryResult,
-) -> None:
-    """Execute MERGE — match or create with idempotent semantics."""
+) -> list[dict[str, Thought]] | None:
+    """Execute MERGE — match or create with idempotent semantics.
+
+    Returns the MATCH phase's rows for a match_merge (None otherwise).
+    """
+    api, brain_id, type_cache = ctx.api, ctx.brain_id, ctx.types
     result.action = "merge"
 
     # If match_merge, resolve MATCH variables first
+    rows = None
     if query.action == "match_merge":
-        await _execute_match(api, brain_id, query, type_cache, resolved)
+        rows = await _execute_match(ctx, query, resolved)
 
     # Process each MERGE node
     for node in query.nodes:
@@ -1124,9 +1306,7 @@ async def _execute_merge(
 
         # Filter by type if specified
         if existing and node.label:
-            existing = await _filter_by_type(
-                api, brain_id, existing, type_cache, node.label
-            )
+            existing = await _filter_by_type(ctx, existing, node.label)
 
         if existing:
             # MATCH path — thought exists
@@ -1182,9 +1362,9 @@ async def _execute_merge(
                     api, brain_id, query.on_create_set, type_cache, resolved, result
                 )
 
-    # Process MERGE relationships
+    # Process MERGE relationships (MATCH ones were read, not written)
     for rel in query.relationships:
-        if rel.source not in query.merge_variables and rel.target not in query.merge_variables:
+        if rel.phase != "merge":
             continue
 
         source_thoughts = resolved.get(rel.source, [])
@@ -1226,6 +1406,7 @@ async def _execute_merge(
                 "to": tgt.name,
                 "relation": rel.rel_types[0],
             })
+    return rows
 
 
 async def _execute_delete(
