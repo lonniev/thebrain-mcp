@@ -988,16 +988,24 @@ async def brain_query(
     Accepts BrainQuery (BQL) -- a Cypher subset supporting MATCH, WHERE, CREATE,
     SET, MERGE, DELETE, and RETURN. See BRAINQUERY.md.
 
-    Matching: WHERE n.name = / CONTAINS / STARTS WITH / ENDS WITH "..."; n.name =~ "regex"
-    (Cypher-style full match, case-sensitive, "(?i)..." to ignore case, must contain literal
-    text); n.name SIMILAR "..." (fuzzy: exact name, then ranked search); {id: "..."} or
-    WHERE n.id = "..." (exact, by id). Arrows: -[:CHILD|PARENT|JUMP|SIBLING]->, --> (any but
-    PARENT), and for MATCH only <-[...]- (reversed) and -[...]- (both ways). RETURN n gives
-    id, name, label and typeId; a MATCH with relationships also returns "rows", one per
-    matched path. Not supported: COUNT, DISTINCT, ORDER BY, SKIP, LIMIT, AS, <>.
+    Matching: WHERE n.name = / CONTAINS / STARTS WITH / ENDS WITH "..."; n.name SIMILAR
+    "..." (fuzzy: exact name, then ranked search); {id: "..."} or WHERE n.id = "..."
+    (exact, by id). n.name =~ "regex" is Cypher-style: a case-sensitive full match,
+    "(?i)..." at the start to ignore case. It needs a scope, because TheBrain cannot list
+    every thought and its name search only finds whole words and word beginnings: start
+    from a known thought and traverse (MATCH (p {name: "..."})-[:CHILD*1..3]->(m) WHERE
+    m.name =~ "..."), or give the pattern a literal word of 2+ characters at a word start
+    (".*Walsh.*", "[Ww]alsh", "(Mary|John) .*"; at most 8 words to search). Otherwise
+    (".*[Ww].lsh.*") it is refused as a full scan, before any call. Arrows:
+    -[:CHILD|PARENT|JUMP|SIBLING]->, --> (any but PARENT), up to *N..5 hops (a query
+    visits at most 2000 thoughts, then warns it is truncated), and for MATCH only
+    <-[...]- (reversed) and -[...]- (both ways). RETURN n gives id, name, label and
+    typeId; a MATCH with relationships also returns "rows", one per matched path. Not
+    supported: COUNT, DISTINCT, ORDER BY, SKIP, LIMIT, AS, <>.
 
-    ⚠️ Name-based matching (MATCH by name, WHERE CONTAINS/STARTS WITH/ENDS WITH/=~/SIMILAR)
-    resolves through the vendor's search/name index, which is incomplete on large brains
+    ⚠️ Matching by name that goes through a name search (MATCH by name, WHERE CONTAINS/
+    STARTS WITH/ENDS WITH/SIMILAR, and a searched =~) resolves through the vendor's
+    search/name index, which is incomplete on large brains
     (TheBrainTech/thebrain-api-quickstart-python#1): a query may fail to match a thought
     that provably exists. An empty match set is NOT proof of absence — do not CREATE/MERGE a
     node on the assumption it is missing without an ID-based check ({id: "..."} or

@@ -22,8 +22,10 @@ MATCH (n) WHERE n.name CONTAINS "MCP" RETURN n
 -- Search by prefix
 MATCH (n) WHERE n.name STARTS WITH "MCP" RETURN n
 
--- Regular expression on the whole name (case-sensitive; (?i) ignores case)
+-- Regular expression on the whole name (case-sensitive; (?i) ignores case);
+-- needs a searchable word, or a known thought to start from
 MATCH (n) WHERE n.name =~ ".*Walsh" RETURN n
+MATCH (p {name: "Leadership"})-[:CHILD*1..3]->(m) WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m
 
 -- Fuzzy/similarity search (exact first, then ranked search)
 MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n
@@ -203,6 +205,7 @@ Rules:
 - An **explicit upper bound** is always required (max 5).
 - `*N` is shorthand for `*N..N`.
 - Bare `*` and `*N..` (no upper) are rejected.
+- A query visits at most **2,000 thoughts** across all its traversals (`MAX_TRAVERSAL_VISITS`). Past that the traversal stops and the result carries a warning that it is truncated; narrow the MATCH (shorter `*N..M`, one relation type instead of `-->`, a starting thought deeper in the tree).
 - BFS traversal with cycle detection (thoughts are never visited twice). A path never comes back through a thought already on it, so `(p)-[:JUMP]->(m)-[:JUMP]->(e)` does not return `p` as an `e`.
 
 ### Multi-Hop Chains
@@ -310,11 +313,44 @@ MATCH (n) WHERE n.name =~ "John .*|Dave .*" RETURN n        -- either prefix
 MATCH (p {name: "Leadership"})-[:CHILD]->(m) WHERE m.name =~ ".*Walsh" RETURN m
 ```
 
-TheBrain has no way to list every thought, so a top-level `=~` (one that has to find thoughts, not filter a chain) first runs a name search for the pattern's literal text — each alternative's longest literal run, at least 2 characters — takes up to 200 results per search, applies the regex, and adds thoughts created earlier in the session. A pattern with no literal text, like `.*` or `[A-Z].*`, is an error: add a word, or traverse from a known thought and filter there. The result carries a warning that the search index can be incomplete, and another when a search hit its 200-result limit.
+##### A regex needs a scope
+
+TheBrain cannot list every thought, and its name search finds **whole words and word beginnings only** — "walsh" finds "John Walsh", but "lsh" never does. So, as in Gremlin, BrainQuery refuses a "full scan": a `=~` has to be scoped by one of
+
+- **a starting thought**: the variable is reached by traversing from a thought matched by `{name: "…"}` or `{id: "…"}`, and the regex filters what the traversal reached;
+- **a searchable word**: the pattern contains a literal word of at least 2 characters at a *word start*, which the planner searches for.
+
+```cypher
+-- Scoped by a starting thought: any pattern works
+MATCH (p {name: "Graphable — Leadership & Bench"})-[:CHILD*1..2]->(m)
+WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m
+
+-- Scoped by id
+MATCH (p {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"})-[:CHILD*1..3]->(m)
+WHERE m.name =~ ".*[Ww].lsh" RETURN m
+
+-- Scoped by a searchable word (searches "walsh")
+MATCH (n) WHERE n.name =~ "(?i).*walsh.*" RETURN n
+
+-- Refused before any call: "lsh" is a fragment from the middle of a word
+MATCH (n) WHERE n.name =~ "(?i).*[Ww].lsh.*" RETURN n
+```
+
+A literal is at a word start when it is first in the pattern, or follows `^`, `\b`, `\s` (or `\s+`), a space, or `.*`. Rules, exactly:
+
+- Every top-level alternative of `a|b` needs its own searchable word, or the query is refused.
+- The planner searches the best word of each alternative: the longest, at least 2 characters. A run that begins mid-word, like `lsh` in `[Ww].lsh`, offers only the words after its first space.
+- When plain text gives nothing, a small class or alternation at a word start is expanded into search words: `[Ww]alsh` searches "Walsh" (the search ignores case, so case-only classes collapse to one search), `(Walsh|Perrett)` searches both. A pattern may need at most **8 searches** (`MAX_SEARCH_TERMS`); `[a-z]alsh` needs 26 and is refused.
+- Without a scope, a pattern with no searchable word — `.*`, `J.*`, `[A-Z].*`, `.*[Ww].lsh.*` — is refused with an error that shows the scoped form built from your own pattern.
+- A `=~` that only filters (on a traversal target, inside `NOT`, or beside an `{id}` or `{name}` on the same node) needs no searchable word.
+- A node with both `{name: "…"}` and a `WHERE … =~` finds the thought by name and the regex confirms it. (With any other WHERE operator the WHERE still drives the search and the name is ignored.)
+
+For a searched `=~`, up to 200 results per search are read, the regex is applied to the whole name, and thoughts created earlier in the session are added. The result carries a warning that the search index can be incomplete, and another when a search hit its 200-result limit.
 
 Patterns are guarded so a query cannot hang the server:
 - at most 200 characters;
 - no nested quantifiers like `(a+)+` or `(\w+\s?)*`, no backreferences, no lookahead or lookbehind;
+- flags go first: `"(?i).*walsh.*"`, not `".*walsh.*(?i)"` (the error shows the fixed pattern);
 - matching stops after 1 second with an error asking for a simpler pattern.
 
 #### Matching by id
@@ -678,7 +714,8 @@ When executing a MATCH, the query planner resolves nodes by operator:
 | `CONTAINS` | `search_thoughts(names only)` → post-filter by substring |
 | `STARTS WITH` | `search_thoughts(names only)` → post-filter by prefix |
 | `ENDS WITH` | `search_thoughts(names only)` → post-filter by suffix |
-| `=~` | `search_thoughts(names only, 200)` per literal term → full regex match, plus session-created thoughts |
+| `=~` on a lookup | `search_thoughts(names only, 200)` per word-start literal (at most 8) → full regex match, plus session-created thoughts. No searchable word: refused before any call |
+| `=~` on a traversal target, or beside `{id}`/`{name}` | no search: the regex filters what the traversal (or id/name lookup) found |
 | `SIMILAR` | `get_thought_by_name()` first, then `search_thoughts()` fallback with similarity ranking |
 | Type label only | `get_types()` → return the type thought itself |
 
