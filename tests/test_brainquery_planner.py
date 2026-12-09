@@ -228,12 +228,12 @@ class TestMatchingModes:
 
     @pytest.mark.asyncio
     async def test_similar_exact_hit(self) -> None:
-        """=~ returns exact match when available."""
+        """SIMILAR returns exact match when available."""
         api = _mock_api()
         t = _thought("t1", "Claude Thoughts")
         api.get_thought_by_name = AsyncMock(return_value=t)
 
-        q = parse('MATCH (n) WHERE n.name =~ "Claude Thoughts" RETURN n')
+        q = parse('MATCH (n) WHERE n.name SIMILAR "Claude Thoughts" RETURN n')
         result = await execute(api, "brain", q)
 
         assert result.success
@@ -243,7 +243,7 @@ class TestMatchingModes:
 
     @pytest.mark.asyncio
     async def test_similar_fallback_to_search(self) -> None:
-        """=~ falls back to search and ranks results."""
+        """SIMILAR falls back to search and ranks results."""
         api = _mock_api()
         t1 = _thought("t1", "Claude Thoughts")
         t2 = _thought("t2", "Claude Code Extensions")
@@ -252,12 +252,15 @@ class TestMatchingModes:
             _search_result(t2), _search_result(t1),
         ])
 
-        q = parse('MATCH (n) WHERE n.name =~ "Claude" RETURN n')
+        q = parse('MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n')
         result = await execute(api, "brain", q)
 
         assert result.success
         assert len(result.results["n"]) == 2
-        api.search_thoughts.assert_called_once()
+        # Unchanged from the old =~: ten results, note content searched too.
+        api.search_thoughts.assert_called_once_with(
+            "brain", "Claude", max_results=10, only_search_thought_names=False
+        )
 
     @pytest.mark.asyncio
     async def test_case_insensitive_matching(self) -> None:
@@ -405,7 +408,7 @@ class TestVariableLengthTraversal:
         grandchild = _thought("gc1", "Grandchild")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[child])
             if thought_id == "c1":
@@ -429,7 +432,7 @@ class TestVariableLengthTraversal:
         grandchild = _thought("gc1", "Grandchild")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[child])
             if thought_id == "c1":
@@ -453,7 +456,7 @@ class TestVariableLengthTraversal:
         b = _thought("b1", "B")
         api.get_thought_by_name = AsyncMock(return_value=a)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "a1":
                 return _graph(a, jumps=[b])
             if thought_id == "b1":
@@ -476,7 +479,7 @@ class TestVariableLengthTraversal:
         leaf = _thought("l1", "Leaf")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[leaf])
             return _graph(_thought(thought_id, "X"))
@@ -505,7 +508,7 @@ class TestMultiHopChainExecution:
         leaf = _thought("l1", "Leaf")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[mid])
             if thought_id == "m1":
@@ -528,7 +531,7 @@ class TestMultiHopChainExecution:
         leaf = _thought("l1", "Leaf")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[mid])
             if thought_id == "m1":
@@ -603,7 +606,7 @@ class TestWildcardUnionTraversal:
 
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[child])
             if thought_id == "c1":
@@ -651,7 +654,7 @@ class TestWildcardUnionTraversal:
 
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[child])
             if thought_id == "c1":
@@ -729,7 +732,7 @@ class TestWildcardUnionTraversal:
         b = _thought("b1", "B")
         api.get_thought_by_name = AsyncMock(return_value=a)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "a1":
                 return _graph(a, children=[b])
             if thought_id == "b1":
@@ -980,7 +983,7 @@ class TestCompoundWhereExecution:
         leaf2 = _thought("l2", "Remove")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[mid])
             if thought_id == "m1":
@@ -1032,7 +1035,7 @@ class TestCompoundWhereExecution:
         ])
 
         q = parse(
-            'MATCH (n) WHERE n.name =~ "Lonnie" AND NOT n.name CONTAINS "Jr" RETURN n'
+            'MATCH (n) WHERE n.name SIMILAR "Lonnie" AND NOT n.name CONTAINS "Jr" RETURN n'
         )
         result = await execute(api, "brain", q)
 

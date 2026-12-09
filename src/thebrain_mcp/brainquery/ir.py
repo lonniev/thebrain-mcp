@@ -8,11 +8,11 @@ from typing import Literal
 
 @dataclass
 class NodePattern:
-    """A node pattern like (n:Person {name: "Alice"})."""
+    """A node pattern like (n:Person {name: "Alice"}) or (n {id: "…"})."""
 
     variable: str
     label: str | None = None
-    properties: dict[str, str] = field(default_factory=dict)
+    properties: dict[str, str] = field(default_factory=dict)  # keys: "name", "id"
 
 
 MAX_HOP_DEPTH = 5
@@ -28,6 +28,10 @@ class RelPattern:
     min_hops: int = 1  # 1 = single hop (default)
     max_hops: int = 1  # 1 = single hop (default)
     variable: str | None = None  # optional variable binding for DELETE
+    # "out" for -[]->, "in" for <-[]-, "both" for -[]-; only MATCH reads may use "in"/"both".
+    direction: Literal["out", "in", "both"] = "out"
+    # The clause the pattern came from: MATCH relationships are read, the rest written.
+    phase: Literal["match", "create", "merge"] = "match"
 
     @property
     def is_variable_length(self) -> bool:
@@ -36,11 +40,12 @@ class RelPattern:
 
 @dataclass
 class WhereClause:
-    """A WHERE filter like n.name = "value" or n.name CONTAINS "sub"."""
+    """A WHERE filter like n.name = "value", n.name =~ "regex" or n.id = "…"."""
 
     variable: str
-    field: str  # currently always "name"
-    operator: Literal["=", "CONTAINS", "STARTS WITH", "ENDS WITH", "=~"]
+    field: Literal["name", "id"]
+    # "=~" is a regular expression (full match); "SIMILAR" is the fuzzy lookup.
+    operator: Literal["=", "CONTAINS", "STARTS WITH", "ENDS WITH", "=~", "SIMILAR"]
     value: str
 
 

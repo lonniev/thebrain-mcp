@@ -262,7 +262,7 @@ class TestVariableLengthE2E:
         grandchild = _thought("gc1", "Grandchild")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[child])
             if thought_id == "c1":
@@ -482,7 +482,7 @@ class TestWildcardUnionE2E:
         grandchild = _thought("gc1", "Grandchild")
         api.get_thought_by_name = AsyncMock(return_value=root)
 
-        async def graph_lookup(brain_id, thought_id):
+        async def graph_lookup(brain_id, thought_id, include_siblings=False):
             if thought_id == "r1":
                 return _graph(root, children=[child])
             if thought_id == "c1":

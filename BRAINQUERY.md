@@ -22,8 +22,17 @@ MATCH (n) WHERE n.name CONTAINS "MCP" RETURN n
 -- Search by prefix
 MATCH (n) WHERE n.name STARTS WITH "MCP" RETURN n
 
+-- Regular expression on the whole name (case-sensitive; (?i) ignores case)
+MATCH (n) WHERE n.name =~ ".*Walsh" RETURN n
+
 -- Fuzzy/similarity search (exact first, then ranked search)
-MATCH (n) WHERE n.name =~ "Claude" RETURN n
+MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n
+
+-- Match by id (reliable: no search index involved)
+MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"}) RETURN n
+
+-- Parents of a thought, with a left arrow
+MATCH (c {name: "Task 1"})<-[:CHILD]-(p) RETURN p
 
 -- Multi-hop chain (grandchildren)
 MATCH (a {name: "Root"})-[:CHILD]->(b)-[:CHILD]->(c) RETURN c
@@ -100,7 +109,7 @@ A node pattern matches or creates a thought. It consists of an optional variable
 
 **Type label**: Maps to a TheBrain thought type. Case-sensitive, must match an existing type name (e.g., `Person`, `Company`, `Event`).
 
-**Properties**: Key-value pairs in curly braces. Currently only `name` is supported as a property key.
+**Properties**: Key-value pairs in curly braces. `name` and `id` are supported. `{id: "..."}` fetches the thought directly (see [Matching by id](#matching-by-id)); with both, the thought must also have that exact name. CREATE and MERGE cannot set an id — TheBrain assigns ids.
 
 ### Relationship Patterns
 
@@ -112,6 +121,8 @@ Relationships connect two node patterns with a direction and type.
 (a)-[:CHILD|JUMP]->(b)       -- union: multiple relation types
 (a)-[r:CHILD]->(b)           -- named relationship variable
 (a)-[r]->(b)                 -- named wildcard variable
+(a)<-[:CHILD]-(b)            -- left arrow: b is a parent of a
+(a)-[:CHILD]-(b)             -- undirected: b is a child or a parent of a
 ```
 
 Supported relationship types and their TheBrain API mappings:
@@ -122,6 +133,20 @@ Supported relationship types and their TheBrain API mappings:
 | `:PARENT`  | 2                   | `b` is a parent of `a` |
 | `:JUMP`    | 3                   | Jump link between `a` and `b` |
 | `:SIBLING` | 4                   | `b` is a sibling of `a` |
+
+#### Arrow direction
+
+`(a)<-[:T]-(b)` means the same as `(b)-[:T]->(a)`, so for reads it is `a`'s relationship reversed: `<-[:CHILD]-` reads parents, `<-[:PARENT]-` reads children, and `:JUMP` and `:SIBLING` are symmetric. An undirected `-[:T]-` reads both ways (`-[:CHILD]-` is children plus parents). With no type, `<-[]-` reads parents, jumps and siblings, and `-[]-` reads all four.
+
+```cypher
+-- Who are John Walsh's parents?
+MATCH (c {name: "John Walsh"})<-[:CHILD]-(p) RETURN p
+
+-- Every neighbour, up and down
+MATCH (n {name: "John Walsh"})-[]-(m) RETURN m
+```
+
+Left and undirected arrows are for MATCH only. CREATE and MERGE relationships, and a relationship variable you DELETE, need a forward arrow `-[:T]->` so the link written is the link you meant; anything else is a syntax error, never a silently flipped link. Deleting a *thought* reached by a left arrow is fine.
 
 #### Wildcard Relations
 
@@ -157,7 +182,7 @@ MATCH (n {name: "Root"})-[r:CHILD|JUMP]->(m) RETURN m
 ```
 
 **Rules:**
-- Wildcard and union are **read-only** — `CREATE` and `MERGE` require exactly one explicit relation type.
+- Wildcard and union are **read-only** — `CREATE` and `MERGE` require exactly one explicit relation type. The MATCH part of a `MATCH ... CREATE` or `MATCH ... MERGE` may use them; only the CREATE/MERGE relationships are written.
 - `DELETE` of a relationship variable also requires exactly one type (e.g., `-[r:JUMP]->`).
 - Wildcards exclude `:PARENT` to prevent traversal from exploding upward.
 - Union types are case-insensitive.
@@ -178,7 +203,7 @@ Rules:
 - An **explicit upper bound** is always required (max 5).
 - `*N` is shorthand for `*N..N`.
 - Bare `*` and `*N..` (no upper) are rejected.
-- BFS traversal with cycle detection (thoughts are never visited twice).
+- BFS traversal with cycle detection (thoughts are never visited twice). A path never comes back through a thought already on it, so `(p)-[:JUMP]->(m)-[:JUMP]->(e)` does not return `p` as an `e`.
 
 ### Multi-Hop Chains
 
@@ -228,9 +253,11 @@ MATCH (n {name: "Concept A"})-[:JUMP]->(j) RETURN j
 MATCH (n {name: "Task 1"})-[:SIBLING]->(s) RETURN s
 ```
 
+Siblings come from TheBrain's graph with siblings requested. TheBrain leaves out of that list a sibling that is also a parent, child or jump of the thought; traverse that relationship to reach it.
+
 #### WHERE clause
 
-Adds filters beyond what the node pattern expresses. Five matching modes are available:
+Adds filters beyond what the node pattern expresses. Six name operators are available, plus id equality:
 
 ```cypher
 -- Exact name match (strict, no search fallback)
@@ -245,8 +272,14 @@ MATCH (n) WHERE n.name STARTS WITH "MCP" RETURN n
 -- Suffix match (case-insensitive)
 MATCH (n) WHERE n.name ENDS WITH "Server" RETURN n
 
+-- Regular expression, matched against the whole name
+MATCH (n) WHERE n.name =~ "(?i)^graphable.*" RETURN n
+
 -- Similarity search (exact first, then search with ranking)
-MATCH (n) WHERE n.name =~ "Claude" RETURN n
+MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n
+
+-- By id
+MATCH (n) WHERE n.id = "9e115e02-fedb-4254-a1ae-39cce16c63e6" RETURN n
 
 -- Combine with type
 MATCH (n:Person) WHERE n.name CONTAINS "Van" RETURN n
@@ -255,12 +288,44 @@ MATCH (n:Person) WHERE n.name CONTAINS "Van" RETURN n
 | Operator | Behavior | Use when |
 |----------|----------|----------|
 | `=` | Strict exact name via `get_thought_by_name`. No fallback. | You know the exact name |
-| `CONTAINS` | Search API + substring filter | Partial name recall |
-| `STARTS WITH` | Search API + prefix filter | You know how a name begins |
-| `ENDS WITH` | Search API + suffix filter | You know how a name ends |
-| `=~` | Exact name first, then search with similarity ranking | Fuzzy/approximate lookup |
+| `CONTAINS` | Name search + substring filter | Partial name recall |
+| `STARTS WITH` | Name search + prefix filter | You know how a name begins |
+| `ENDS WITH` | Name search + suffix filter | You know how a name ends |
+| `=~` | Name search for the pattern's literal text, then a full regex match | A pattern: alternatives, anchors, character classes |
+| `SIMILAR` | Exact name first, then search with similarity ranking | Fuzzy/approximate lookup |
+| `n.id =` | `get_thought` by id | You have the id |
 
-**Note**: Inline property syntax `{name: "value"}` behaves identically to `WHERE n.name = "value"` — strict exact match with no search fallback. Use `=~` if you want the old fuzzy behavior.
+**Note**: Inline property syntax `{name: "value"}` behaves identically to `WHERE n.name = "value"` — strict exact match with no search fallback. Use `SIMILAR` for a fuzzy lookup.
+
+`CONTAINS`, `STARTS WITH` and `ENDS WITH` search thought names only (not notes) and are case-insensitive. On a traversal target they filter the thoughts the chain reached. `SIMILAR` on a traversal target is a case-insensitive substring filter.
+
+#### Regular expressions (`=~`)
+
+`=~` follows Cypher: the pattern (Python `re` syntax) must match the **whole** name, and matching is case-sensitive. Start the pattern with `(?i)` to ignore case.
+
+```cypher
+MATCH (n) WHERE n.name =~ ".*Walsh" RETURN n               -- ends with Walsh
+MATCH (n) WHERE n.name =~ "(?i)^graphable.*" RETURN n      -- starts with graphable, any case
+MATCH (n) WHERE n.name =~ "John .*|Dave .*" RETURN n        -- either prefix
+MATCH (p {name: "Leadership"})-[:CHILD]->(m) WHERE m.name =~ ".*Walsh" RETURN m
+```
+
+TheBrain has no way to list every thought, so a top-level `=~` (one that has to find thoughts, not filter a chain) first runs a name search for the pattern's literal text — each alternative's longest literal run, at least 2 characters — takes up to 200 results per search, applies the regex, and adds thoughts created earlier in the session. A pattern with no literal text, like `.*` or `[A-Z].*`, is an error: add a word, or traverse from a known thought and filter there. The result carries a warning that the search index can be incomplete, and another when a search hit its 200-result limit.
+
+Patterns are guarded so a query cannot hang the server:
+- at most 200 characters;
+- no nested quantifiers like `(a+)+` or `(\w+\s?)*`, no backreferences, no lookahead or lookbehind;
+- matching stops after 1 second with an error asking for a simpler pattern.
+
+#### Matching by id
+
+`{id: "..."}` or `WHERE n.id = "..."` fetches the thought with `get_thought` — no search index, so a miss really means the id is not in this brain, and the error says so. Ids compare case-insensitively.
+
+```cypher
+MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"}) RETURN n
+MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"})-[:CHILD]->(c) RETURN c
+MATCH (n {id: "9e115e02-fedb-4254-a1ae-39cce16c63e6"}) WHERE n.name =~ ".*Walsh" RETURN n
+```
 
 #### Compound WHERE Conditions
 
@@ -275,15 +340,15 @@ MATCH (n) WHERE n.name = "Alice" OR n.name = "Bob" RETURN n
 
 -- NOT: exclude matches (prefix unary)
 MATCH (a {name: "Root"})-[:CHILD]->(p)
-WHERE NOT p.name =~ "Kelsey"
+WHERE NOT p.name SIMILAR "Kelsey"
 RETURN p
 
 -- NOT with AND: positive clause drives search, NOT filters
-MATCH (n) WHERE n.name =~ "Lonnie" AND NOT n.name CONTAINS "Jr" RETURN n
+MATCH (n) WHERE n.name SIMILAR "Lonnie" AND NOT n.name CONTAINS "Jr" RETURN n
 
 -- NOT with parenthesized group
 MATCH (a {name: "Root"})-[:CHILD]->(p)
-WHERE NOT (p.name =~ "Kelsey" OR p.name =~ "Meagan")
+WHERE NOT (p.name SIMILAR "Kelsey" OR p.name SIMILAR "Meagan")
 RETURN p
 
 -- XOR: exactly one condition true (symmetric difference)
@@ -328,7 +393,7 @@ RETURN c
 
 -- Combine with name conditions
 MATCH (a {name: "Lonnie VanZandt"})-[:CHILD]->(c:Person)
-WHERE c.label IS NOT NULL AND c.name =~ "Kelsey"
+WHERE c.label IS NOT NULL AND c.name SIMILAR "Kelsey"
 RETURN c
 ```
 
@@ -361,6 +426,17 @@ RETURN n.id           -- just the thought ID
 RETURN n, m           -- multiple variables
 RETURN n.name, n.id   -- multiple fields
 ```
+
+`RETURN n` gives each thought's `id`, `name`, `label` and `typeId`. `n.name` and `n.id` are the only fields; other fields, `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` and `AS` get an error that says so.
+
+The result has `results`: one list per returned variable, each thought once. For a source, that is the thoughts it matched; for a traversal target, the thoughts reached at that hop. A MATCH with relationships also returns `rows`: one row per matched path, binding each returned variable, so you can tell which source reached which target:
+
+```cypher
+MATCH (s {name: "Start"})-[:JUMP]->(m)-[:JUMP]->(e) RETURN m, e
+-- "rows": [{"m": M1, "e": E1}, {"m": M2, "e": E2}]
+```
+
+Patterns separated by commas multiply into rows; past 500 rows the list is cut short with a warning. Any `warnings` (an incomplete index, a cut-short list) come back in the result.
 
 ### WRITE Queries (CREATE)
 
@@ -429,7 +505,7 @@ MATCH (p {name: "Untyped Thought"}) SET p:Person RETURN p
 
 ```cypher
 MATCH (a {name: "Root"})-[:CHILD]->(p:Person)
-WHERE p.name =~ "Kelsey"
+WHERE p.name SIMILAR "Kelsey"
 SET p.label = "Daughter"
 RETURN p
 ```
@@ -598,10 +674,12 @@ When executing a MATCH, the query planner resolves nodes by operator:
 | Operator | Resolution path |
 |----------|-----------------|
 | `=` or `{name: ...}` | `get_thought_by_name()` only. Strict. |
-| `CONTAINS` | `search_thoughts()` → post-filter by substring |
-| `STARTS WITH` | `search_thoughts()` → post-filter by prefix |
-| `ENDS WITH` | `search_thoughts()` → post-filter by suffix |
-| `=~` | `get_thought_by_name()` first, then `search_thoughts()` fallback with similarity ranking |
+| `{id: ...}` or `n.id =` | `get_thought()` only. Strict. |
+| `CONTAINS` | `search_thoughts(names only)` → post-filter by substring |
+| `STARTS WITH` | `search_thoughts(names only)` → post-filter by prefix |
+| `ENDS WITH` | `search_thoughts(names only)` → post-filter by suffix |
+| `=~` | `search_thoughts(names only, 200)` per literal term → full regex match, plus session-created thoughts |
+| `SIMILAR` | `get_thought_by_name()` first, then `search_thoughts()` fallback with similarity ranking |
 | Type label only | `get_types()` → return the type thought itself |
 
 After candidate resolution, **type filtering** is applied lazily — only if candidates exist and a type label is specified.
@@ -615,11 +693,15 @@ The following Cypher features are explicitly out of scope. BrainQuery will retur
 | Feature | Why excluded | Alternative |
 |---------|-------------|-------------|
 | Aggregations (`COUNT`, `COLLECT`) | Not a reporting tool | Use `get_brain_stats` for counts |
+| `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`, `AS` | Results are already distinct and unordered | Sort or trim the returned list yourself |
+| `<>`, `!=` | Inequality is written with `NOT` | `WHERE n.name CONTAINS "..." AND NOT n.name = "..."` |
+| `RETURN n.label`, `RETURN n.typeId` | Only `name` and `id` are returnable fields | `RETURN n` (includes `label` and `typeId`) |
+| `(a)--(b)`, `(a)<--(b)` | `--` starts a comment | `(a)-[]-(b)`, `(a)<-[]-(b)` |
 | `OPTIONAL MATCH` | Adds null-handling complexity | Run two separate queries |
 | `UNION` | Use separate queries | Run queries independently |
 | Path variables `p = (a)-[*]->(b)` | Path binding not supported | Use variable-length paths or chains |
 | `OR` across different variables | Cross-variable OR has ambiguous semantics | Use separate queries |
-| Property value comparisons (except `name`) | Only `name` supports value operators (`=`, `CONTAINS`, etc.) | Use `IS NULL`/`IS NOT NULL` for existence checks on other properties |
+| Property value comparisons (except `name`, `id`) | Only `name` supports value operators (`=`, `CONTAINS`, etc.); `id` supports `=` | Use `IS NULL`/`IS NOT NULL` for existence checks on other properties |
 | Standalone `DELETE` without `MATCH` | Always requires a MATCH clause | Use `MATCH ... DELETE` |
 
 ## Formal Grammar (EBNF)
@@ -661,10 +743,12 @@ node_pattern    = "(" , variable , [ ":" , type_label ] ,
                   [ "{" , property_map , "}" ] , ")" ;
 
 rel_pattern     = "-->"
-                | "-[" , "]->"
-                | "-[" , [ variable , ":" ] , relation_types , [ hop_spec ] , "]->"
-                | "-[" , variable , [ hop_spec ] , "]->"
-                | "-[" , hop_spec , "]->" ;
+                | "-[" , [ rel_body ] , "]->"     (* forward *)
+                | "<-[" , [ rel_body ] , "]-"     (* left: MATCH only *)
+                | "-[" , [ rel_body ] , "]-" ;    (* undirected: MATCH only *)
+rel_body        = [ variable ] , ":" , relation_types , [ hop_spec ]
+                | variable , [ hop_spec ]
+                | hop_spec ;
 relation_types  = rel_type , { "|" , rel_type } ;
 hop_spec        = "*" , int , ".." , int
                 | "*" , int ;
@@ -674,7 +758,8 @@ type_label      = identifier ;
 identifier      = letter , { letter | digit | "_" } ;
 
 property_map    = property , { "," , property } ;
-property        = "name" , ":" , string_literal ;
+property        = "name" , ":" , string_literal
+                | "id" , ":" , string_literal ;   (* MATCH only *)
 
 string_literal  = '"' , { any_char - '"' } , '"' ;
 
@@ -684,9 +769,10 @@ and_expr        = where_atom , { "AND" , where_atom } ;
 where_atom      = "(" , or_expr , ")"
                 | variable , "." , property_name , "IS" , "NOT" , "NULL"
                 | variable , "." , property_name , "IS" , "NULL"
-                | variable , "." , "name" , where_op , string_literal ;
+                | variable , "." , "name" , where_op , string_literal
+                | variable , "." , "id" , "=" , string_literal ;
 where_op        = "=" | "CONTAINS" | "STARTS" , "WITH"
-                | "ENDS" , "WITH" | "=~" ;
+                | "ENDS" , "WITH" | "=~" | "SIMILAR" ;
 property_name   = "name" | "id" | "label" | "typeId"
                 | "foregroundColor" | "backgroundColor" | "kind" ;
 
@@ -719,4 +805,6 @@ rel_type        = "CHILD" | "PARENT" | "JUMP" | "SIBLING" ;
 | `CREATE` relationship | `create_link` API |
 | `DELETE` node | `delete_thought` API |
 | `DELETE` relationship | `delete_link` API |
-| `RETURN` | Response formatting (thought ID, name, type) |
+| `{id: ...}`, `n.id =` | `get_thought` API |
+| `<-[:CHILD]-` | `:PARENT`, read from the same graph |
+| `RETURN` | Response formatting (thought id, name, label, typeId; `rows` per path) |

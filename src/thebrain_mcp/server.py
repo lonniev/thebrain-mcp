@@ -986,14 +986,23 @@ async def brain_query(
     """Primary tool for pattern-based operations on TheBrain. Requires npub for credit billing.
 
     Accepts BrainQuery (BQL) -- a Cypher subset supporting MATCH, WHERE, CREATE,
-    SET, MERGE, DELETE, and RETURN.
+    SET, MERGE, DELETE, and RETURN. See BRAINQUERY.md.
 
-    ⚠️ Name-based matching (MATCH by name, WHERE CONTAINS/STARTS WITH/=~) resolves through
-    the vendor's search/name index, which is incomplete on large brains
+    Matching: WHERE n.name = / CONTAINS / STARTS WITH / ENDS WITH "..."; n.name =~ "regex"
+    (Cypher-style full match, case-sensitive, "(?i)..." to ignore case, must contain literal
+    text); n.name SIMILAR "..." (fuzzy: exact name, then ranked search); {id: "..."} or
+    WHERE n.id = "..." (exact, by id). Arrows: -[:CHILD|PARENT|JUMP|SIBLING]->, --> (any but
+    PARENT), and for MATCH only <-[...]- (reversed) and -[...]- (both ways). RETURN n gives
+    id, name, label and typeId; a MATCH with relationships also returns "rows", one per
+    matched path. Not supported: COUNT, DISTINCT, ORDER BY, SKIP, LIMIT, AS, <>.
+
+    ⚠️ Name-based matching (MATCH by name, WHERE CONTAINS/STARTS WITH/ENDS WITH/=~/SIMILAR)
+    resolves through the vendor's search/name index, which is incomplete on large brains
     (TheBrainTech/thebrain-api-quickstart-python#1): a query may fail to match a thought
     that provably exists. An empty match set is NOT proof of absence — do not CREATE/MERGE a
-    node on the assumption it is missing without an ID-based check (get_thought). Matching by
-    ID is reliable; matching by name inherits the index's blind spots.
+    node on the assumption it is missing without an ID-based check ({id: "..."} or
+    get_thought). Matching by ID is reliable; matching by name inherits the index's blind
+    spots.
 
     Args:
         query: A BrainQuery string (Cypher subset).

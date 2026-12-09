@@ -353,11 +353,21 @@ class TestWhereClause:
         assert q.where_expr.operator == "ENDS WITH"
         assert q.where_expr.value == "Server"
 
-    def test_similar(self) -> None:
-        q = parse('MATCH (n) WHERE n.name =~ "Claude" RETURN n')
+    def test_regex(self) -> None:
+        q = parse('MATCH (n) WHERE n.name =~ ".*Claude" RETURN n')
         assert isinstance(q.where_expr, WhereClause)
         assert q.where_expr.operator == "=~"
+        assert q.where_expr.value == ".*Claude"
+
+    def test_similar(self) -> None:
+        q = parse('MATCH (n) WHERE n.name SIMILAR "Claude" RETURN n')
+        assert isinstance(q.where_expr, WhereClause)
+        assert q.where_expr.operator == "SIMILAR"
         assert q.where_expr.value == "Claude"
+
+    def test_an_unsafe_regex_is_a_syntax_error(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match="^Nested quantifiers"):
+            parse('MATCH (n) WHERE n.name =~ "(a+)+" RETURN n')
 
     def test_case_insensitive_starts_with(self) -> None:
         q = parse('MATCH (n) WHERE n.name starts with "X" RETURN n')
@@ -1049,3 +1059,126 @@ class TestKeywordsInStrings:
     def test_keyword_regression_delete_still_works(self) -> None:
         q = parse('MATCH (a {name: "Alice"}), (b {name: "Bob"}) DELETE a')
         assert q.action == "match_delete"
+
+
+# ---------------------------------------------------------------------------
+# Arrows, ids, and the clause a relationship belongs to
+# ---------------------------------------------------------------------------
+
+ID = "9e115e02-fedb-4254-a1ae-39cce16c63e6"
+
+
+class TestArrows:
+    @pytest.mark.parametrize(("arrow", "direction", "types", "variable"), [
+        ("-->", "out", None, None),
+        ("-[:CHILD]->", "out", ["CHILD"], None),
+        ("<-[:CHILD]-", "in", ["CHILD"], None),
+        ("<-[]-", "in", None, None),
+        ("-[r]-", "both", None, "r"),
+        ("-[]-", "both", None, None),
+        ("-[r:JUMP|SIBLING]-", "both", ["JUMP", "SIBLING"], "r"),
+    ])
+    def test_direction(self, arrow, direction, types, variable) -> None:
+        rel = parse(f'MATCH (a {{name: "A"}}){arrow}(b) RETURN b').relationships[0]
+        assert (rel.direction, rel.rel_types, rel.variable) == (direction, types, variable)
+        assert (rel.source, rel.target, rel.phase) == ("a", "b", "match")
+
+    def test_left_arrow_with_hops(self) -> None:
+        rel = parse('MATCH (a {name: "A"})<-[:CHILD*1..3]-(b) RETURN b').relationships[0]
+        assert (rel.direction, rel.min_hops, rel.max_hops) == ("in", 1, 3)
+
+    def test_each_relationship_knows_its_clause(self) -> None:
+        q = parse('MATCH (a {name: "A"})-->(b) CREATE (b)-[:JUMP]->(c {name: "C"})')
+        assert [r.phase for r in q.relationships] == ["match", "create"]
+        q = parse('MATCH (a {name: "A"})-->(b) MERGE (b)-[:JUMP]->(c {name: "C"})')
+        assert [r.phase for r in q.relationships] == ["match", "merge"]
+
+    def test_a_match_create_may_read_with_a_wildcard(self) -> None:
+        q = parse('MATCH (a {name: "A"})-->(b) CREATE (b)-[:JUMP]->(c {name: "C"})')
+        assert q.relationships[0].rel_types is None
+
+    @pytest.mark.parametrize("query", [
+        'MATCH (a {name: "A"}) CREATE (a)<-[:CHILD]-(b {name: "B"})',
+        'MATCH (a {name: "A"}) CREATE (a)-[:CHILD]-(b {name: "B"})',
+        'MATCH (a {name: "A"}) MERGE (a)<-[:CHILD]-(b {name: "B"})',
+        'MATCH (a {name: "A"})<-[r:CHILD]-(b) DELETE r',
+        'MATCH (a {name: "A"})-[r:CHILD]-(b) DELETE r',
+    ])
+    def test_a_write_needs_a_forward_arrow(self, query) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match="needs a forward arrow"):
+            parse(query)
+
+    def test_deleting_a_thought_reached_by_a_left_arrow_is_allowed(self) -> None:
+        q = parse('MATCH (a {name: "A"})<-[:CHILD]-(b) DELETE b')
+        assert q.relationships[0].direction == "in"
+
+
+class TestMatchById:
+    def test_inline_id(self) -> None:
+        q = parse(f'MATCH (n {{id: "{ID}"}}) RETURN n')
+        assert q.nodes[0].properties == {"id": ID}
+
+    def test_inline_id_and_name(self) -> None:
+        q = parse(f'MATCH (n {{id: "{ID}", name: "X"}}) RETURN n')
+        assert q.nodes[0].properties == {"id": ID, "name": "X"}
+
+    def test_where_id(self) -> None:
+        q = parse(f'MATCH (n) WHERE n.id = "{ID}" RETURN n')
+        assert q.where_expr == WhereClause(variable="n", field="id", operator="=", value=ID)
+
+    def test_id_is_null_still_parses(self) -> None:
+        q = parse('MATCH (n {name: "X"})-->(m) WHERE m.id IS NOT NULL RETURN m')
+        assert q.where_expr == ExistenceCondition(variable="m", property="id", negated=True)
+
+    @pytest.mark.parametrize("query", [
+        f'CREATE (n {{id: "{ID}", name: "X"}})',
+        f'MERGE (n {{id: "{ID}", name: "X"}})',
+    ])
+    def test_a_write_cannot_set_an_id(self, query) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match="cannot set an id"):
+            parse(query)
+
+
+class TestPlainLanguageErrors:
+    @pytest.mark.parametrize(("query", "message"), [
+        ("MATCH (n) RETURN count(n)", "'COUNT' is not supported"),
+        ("MATCH (n) RETURN COUNT (n)", "'COUNT' is not supported"),
+        ("MATCH (n) RETURN DISTINCT n", "'DISTINCT' is not supported in RETURN"),
+        ("MATCH (n) RETURN n ORDER BY n.name", "'ORDER BY' is not supported in RETURN"),
+        ("MATCH (n) RETURN n SKIP 5", "'SKIP' is not supported in RETURN"),
+        ("MATCH (n) RETURN n LIMIT 5", "'LIMIT' is not supported in RETURN"),
+        ("MATCH (n) RETURN n.name AS title", "'AS' is not supported in RETURN"),
+        ('MATCH (n) WHERE n.name <> "X" RETURN n', "'<>' is not supported"),
+        ('MATCH (n) WHERE n.name != "X" RETURN n', "'!=' is not supported"),
+        ("MATCH (n) RETURN n.typeId", "RETURN n.typeId is not supported"),
+        ("MATCH (n) RETURN n.label", "RETURN n.label is not supported"),
+        ('MATCH (a {name: "A"})--(b) RETURN b', "'--' starts a comment"),
+        ('MATCH (a {name: "A"})<--(b) RETURN b', "'--' starts a comment"),
+    ])
+    def test_unsupported_syntax_is_named(self, query, message) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match=message):
+            parse(query)
+
+    def test_keywords_inside_strings_and_comments_are_ignored(self) -> None:
+        q = parse('MATCH (n {name: "Count AS Limit"}) RETURN n -- distinct, ordered')
+        assert q.nodes[0].properties == {"name": "Count AS Limit"}
+
+    def test_a_syntax_error_names_what_it_expected(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError) as info:
+            parse('MATCH (n) WHERE n.name ~ "x" RETURN n')
+        message = str(info.value)
+        assert "line 1, column 24" in message
+        assert "Expected one of: =, =~, CONTAINS, ENDS, IS, SIMILAR, STARTS" in message
+        assert "__ANON" not in message and "EQUAL" not in message
+
+    def test_a_query_that_stops_short_says_so(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError) as info:
+            parse('MATCH (n {name: "X"})')
+        message = str(info.value)
+        assert message.startswith("Syntax error at the end of the query:")
+        assert "a comma" in message and "RETURN" in message
+
+    def test_a_validation_error_is_not_wrapped(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError) as info:
+            parse('MATCH (p {name: "X"}) CREATE (p)-->(n {name: "Y"})')
+        assert str(info.value).startswith("CREATE requires exactly one relation type")
