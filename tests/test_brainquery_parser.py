@@ -382,9 +382,14 @@ class TestWhereClause:
         with pytest.raises(BrainQuerySyntaxError, match=r'Put \(\?is\) at the start'):
             parse('MATCH (n) WHERE n.name =~ "walsh(?i)(?s)" RETURN n')
 
-    def test_an_unsafe_regex_is_a_syntax_error(self) -> None:
-        with pytest.raises(BrainQuerySyntaxError, match="^Nested quantifiers"):
-            parse('MATCH (n) WHERE n.name =~ "(a+)+" RETURN n')
+    def test_a_malformed_regex_is_a_syntax_error(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match=r"^Invalid regex '\(\[':"):
+            parse('MATCH (n) WHERE n.name =~ "([" RETURN n')
+
+    @pytest.mark.parametrize("pattern", ["(a+)+", r"(\w)\1", "(?<=John )Walsh", "(?=x).*"])
+    def test_any_other_regex_syntax_parses(self, pattern: str) -> None:
+        q = parse(f'MATCH (p {{name: "R"}})-->(n) WHERE n.name =~ "{pattern}" RETURN n')
+        assert q.where_expr.value == pattern
 
     def test_case_insensitive_starts_with(self) -> None:
         q = parse('MATCH (n) WHERE n.name starts with "X" RETURN n')

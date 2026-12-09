@@ -27,7 +27,7 @@ from thebrain_mcp.brainquery.ir import (
     WhereOr,
     WhereXor,
 )
-from thebrain_mcp.brainquery.regex import RegexError, compile_name_regex
+from thebrain_mcp.brainquery.regex import RegexError, check_name_regex
 
 # ---------------------------------------------------------------------------
 # Lark grammar
@@ -447,7 +447,7 @@ class _BrainQueryTransformer(Transformer):
     def where_atom(self, variable, op, value):
         if op == "=~":
             try:
-                compile_name_regex(value)
+                check_name_regex(value)
             except RegexError as e:
                 raise BrainQuerySyntaxError(str(e)) from e
         return WhereClause(variable=variable, field="name", operator=op, value=value)

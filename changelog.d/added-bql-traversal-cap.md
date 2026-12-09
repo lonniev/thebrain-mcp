@@ -3,6 +3,5 @@
   carries a warning that it is truncated. Hop limits are unchanged (an explicit
   upper bound of at most 5), and their errors now name the limit from one
   constant.
-- A `(?i)` flag placed after the start of a `=~` pattern gets an error that
-  shows the corrected pattern, instead of Python's "global flags not at the
-  start of the expression".
+- A query reads each thought's graph from TheBrain at most once, and reads
+  every graph with siblings when any relationship in the query needs them.
