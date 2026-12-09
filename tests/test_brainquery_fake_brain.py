@@ -166,6 +166,43 @@ class TestRegexOperator:
         assert "took longer than 0.3 s" in result["errors"][0]
 
 
+class TestRegexSearchesWordStarts:
+    """TheBrain's search finds words and word beginnings, so =~ only finds what it can search."""
+
+    async def test_a_literal_from_the_middle_of_a_word_finds_nothing(
+        self, brain_api, walsh_brain
+    ):
+        result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ "(?i).*[Ww].lsh.*" RETURN n')
+
+        assert result["success"] and result["results"]["n"] == []
+        assert [p["queryText"] for p in _params(walsh_brain, r"^/search/")] == [["lsh"]]
+
+    async def test_a_literal_word_finds_it(self, brain_api, walsh_brain):
+        result = await bql(brain_api, 'MATCH (n) WHERE n.name =~ "(?i).*walsh.*" RETURN n')
+
+        assert sorted(_names(result, "n")) == ["John Walsh", "Mary Walsh-Ng"]
+
+    async def test_scoped_under_a_known_thought_the_same_pattern_finds_it(
+        self, brain_api, walsh_brain
+    ):
+        result = await bql(
+            brain_api,
+            'MATCH (p {name: "Leadership"})-[:CHILD*1..2]->(m) '
+            'WHERE m.name =~ "(?i).*[Ww].lsh.*" RETURN m',
+        )
+
+        assert sorted(_names(result, "m")) == ["John Walsh", "Mary Walsh-Ng"]
+
+    async def test_a_name_on_the_node_is_ignored_when_a_regex_drives(
+        self, brain_api, walsh_brain
+    ):
+        result = await bql(
+            brain_api, 'MATCH (n {name: "Dave Perrett"}) WHERE n.name =~ ".*Walsh" RETURN n'
+        )
+
+        assert _names(result, "n") == ["John Walsh"]
+
+
 class TestSimilar:
     async def test_similar_is_the_old_fuzzy_lookup_with_content_hits(
         self, brain_api, walsh_brain

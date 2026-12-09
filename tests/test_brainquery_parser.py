@@ -365,6 +365,10 @@ class TestWhereClause:
         assert q.where_expr.operator == "SIMILAR"
         assert q.where_expr.value == "Claude"
 
+    def test_a_flag_group_after_the_start_is_refused_with_python_wording(self) -> None:
+        with pytest.raises(BrainQuerySyntaxError, match="global flags not at the start"):
+            parse('MATCH (n) WHERE n.name =~ ".*walsh.*(?i)" RETURN n')
+
     def test_an_unsafe_regex_is_a_syntax_error(self) -> None:
         with pytest.raises(BrainQuerySyntaxError, match="^Nested quantifiers"):
             parse('MATCH (n) WHERE n.name =~ "(a+)+" RETURN n')

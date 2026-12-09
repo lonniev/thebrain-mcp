@@ -8,7 +8,7 @@ It answers both API versions: v1 at the unversioned paths, v2 under ``/v2/``.
   trails writes by ``graph_lag`` seconds; ``/search`` and ``?nameExact`` read an index
   that trails by ``index_lag`` seconds (the vendor documents ~0.5 s and up to 15 s).
   Time is a manual clock — ``advance()`` — so lag tests never sleep.
-* **Vendor quirks.** POST /thoughts HTML-escapes name/label (#207); a v1 PATCH silently
+* **Vendor quirks.** Search matches whole words and word beginnings only; POST /thoughts HTML-escapes name/label (#207); a v1 PATCH silently
   ignores paths it can't patch and can silently refuse a retype (#187); desktop-synced
   links refuse DELETE with 400 (#186) and so does an already-gone link (the "ghost");
   POST /links upserts the pair; nameExact answers only the first match; a URL attached
@@ -472,12 +472,15 @@ class FakeBrain:
 
     def _search(self, request: httpx.Request, b: str) -> httpx.Response:
         q = self._query(request)
-        needle = q["queryText"].casefold()
+        # TheBrain's search finds whole words and word beginnings, never a fragment
+        # from the middle of a word: "walsh" finds "John Walsh", "lsh" does not.
+        # (Seen live 2026-12-09: .*[Ww].lsh.* searched "lsh" and found nothing.)
+        word_start = re.compile(r"(?<!\w)" + re.escape(q["queryText"]), re.IGNORECASE)
         names_only = q.get("onlySearchThoughtNames") == "true"
         hits = []
         for thought in self._view(self.index_lag).thoughts.values():
             haystack = [thought["name"]] if names_only else [thought["name"], thought["label"] or ""]
-            if any(needle in text.casefold() for text in haystack):
+            if any(word_start.search(text) for text in haystack):
                 hits.append({"searchResultType": 1, "sourceThought": thought,
                              "name": thought["name"], "attachmentId": ZERO_GUID})
         return self._json(hits[: int(q.get("maxResults", "30"))])
