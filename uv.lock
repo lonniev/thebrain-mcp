@@ -1942,7 +1942,7 @@ requires-dist = [
     { name = "python-dateutil", specifier = ">=2.8.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.16.0" },
-    { name = "tollbooth-dpyc", extras = ["nostr"], specifier = "==0.138.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr"], specifier = "==0.139.0" },
 ]
 provides-extras = ["dev"]
 
@@ -1954,7 +1954,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.138.0"
+version = "0.139.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -1962,9 +1962,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b9/88/06a04a7e760d43c7635bf68060341a545c39a740b62297c26e571c02d183/tollbooth_dpyc-0.138.0.tar.gz", hash = "sha256:4d7fe328995f766d3ebfba0defc11388126f85ec68575396e2c70521d78e27b6", size = 3120164, upload-time = "2026-12-09T01:12:11.509Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/ab/9edc19ffdb91a9bb5a009a0ef85a8621a5a7a12fc4f9e769aa60cc6de760/tollbooth_dpyc-0.139.0.tar.gz", hash = "sha256:32d802e8f135858a59ec1f150493a810b19ef724ca4205cdb9692e1103622c4c", size = 3103004, upload-time = "2026-12-10T23:24:16.323Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1e/33/f652996071893a451ecab79fdd2fbe94efc44a405884b32d1ffba58aa50b/tollbooth_dpyc-0.138.0-py3-none-any.whl", hash = "sha256:e831c01cdb4549dd28d51d1831ffa969e258525588d839e0791ad2de615c595b", size = 573314, upload-time = "2026-12-09T01:12:09.417Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/72/4c3fffd70e3be937dd2bf38439cc112f6306f0a4d24529b39b496dd81058/tollbooth_dpyc-0.139.0-py3-none-any.whl", hash = "sha256:2c2cd6fea1cc712cca5ae4213e1c01b5e6530b8b8e96d7862974901d154771bb", size = 561132, upload-time = "2026-12-10T23:24:14.1Z" },
 ]
 
 [package.optional-dependencies]
