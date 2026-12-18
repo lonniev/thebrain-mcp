@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.lonniev/personalbrain-mcp",
+  "name": "com.tollbooth-dpyc/personalbrain-mcp",
   "title": "Personal Brain",
   "description": "Personal Brain — AI access to your TheBrain knowledge graph, a Tollbooth DPYC™ Operator",
   "websiteUrl": "https://cafe.tollbooth-dpyc.com/products/personal-brain-mcp",

@@ -1,3 +1,10 @@
+# Thin caller — a v* tag, or a manual run, asks dpyc-community's fleet
+# publisher (mcp-registry-fleet-publish.yml) to publish this server under
+# com.tollbooth-dpyc/*. The registry key stays on that repository.
+# GITHUB_TOKEN cannot dispatch another repository, so this mints the factory
+# App token (contents: write on dpyc-community) and does not check this repo
+# out first. actions/create-github-app-token@v3 is a major tag, the same pin
+# style as actions/checkout@v7 in ci.yml.
 name: Publish to MCP Registry
 
 on:
@@ -5,9 +12,28 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
-  publish:
-    permissions:
-      id-token: write
-      contents: read
-    uses: lonniev/dpyc-community/.github/workflows/mcp-registry-publish.yml@main
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint a token that can dispatch dpyc-community
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DPYC_BOT_APP_ID }}
+          private-key: ${{ secrets.DPYC_BOT_PRIVATE_KEY }}
+          owner: lonniev
+          repositories: dpyc-community
+          permission-contents: write
+      - name: Ask the fleet publisher
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh api --method POST repos/lonniev/dpyc-community/dispatches \
+            -f event_type=mcp-registry-publish \
+            -f client_payload[repo]="${GITHUB_REPOSITORY#*/}" \
+            -f client_payload[ref]="$GITHUB_REF"
