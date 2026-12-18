@@ -1,0 +1,1 @@
+- The Official MCP Registry name is `com.tollbooth-dpyc/personalbrain-mcp`. A `v*` tag or a manual run asks dpyc-community's fleet publisher to publish it.
