@@ -2011,7 +2011,7 @@ requires-dist = [
     { name = "python-dateutil", specifier = ">=2.8.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.16.0" },
-    { name = "tollbooth-dpyc", extras = ["nostr", "telemetry"], specifier = "==0.143.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr", "telemetry"], specifier = "==0.144.0" },
 ]
 provides-extras = ["dev"]
 
@@ -2023,7 +2023,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.143.0"
+version = "0.144.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -2031,9 +2031,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/91/84/b39625b1b38bce0014de2d3549b86112fc0a599bf949cdede9ba45bdc369/tollbooth_dpyc-0.143.0.tar.gz", hash = "sha256:68782b4692b6e65bd5190b8897f9a9503279f19900922e0e909ee8e963d9e132", size = 3154763, upload-time = "2026-12-24T21:38:29.986Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1d/c1/fb0851857eb794b3203110a4763fb896583b99c0b925824e6b91f97ede7b/tollbooth_dpyc-0.144.0.tar.gz", hash = "sha256:c390426a2a80bfd66dde94877a3e763e78c01e4f65f7d2bf8ad35c00df555de6", size = 3157096, upload-time = "2026-12-25T02:24:16.119Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/57/5b/ab753855ecb804c5cf6bd832314f320185af82f9cf70a62c1a6db4d951d9/tollbooth_dpyc-0.143.0-py3-none-any.whl", hash = "sha256:026f2277464d30f2ca7c6da79607d1b0939d37cd670d8eb553d17c54691c5da1", size = 590055, upload-time = "2026-12-24T21:38:28.607Z" },
+    { url = "https://files.pythonhosted.org/packages/96/2f/dbf231ced6072f1a525e1bdf3c9169b7a0090e7fbdbc770ea4ccc4f639aa/tollbooth_dpyc-0.144.0-py3-none-any.whl", hash = "sha256:7049f10d087ed494b72c58c136239d5411b9511882bfb9478976af88820bd70e", size = 591061, upload-time = "2026-12-25T02:24:14.252Z" },
 ]
 
 [package.optional-dependencies]
