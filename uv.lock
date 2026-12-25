@@ -2011,7 +2011,7 @@ requires-dist = [
     { name = "python-dateutil", specifier = ">=2.8.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.16.0" },
-    { name = "tollbooth-dpyc", extras = ["nostr", "telemetry"], specifier = "==0.144.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr", "telemetry"], specifier = "==0.145.0" },
 ]
 provides-extras = ["dev"]
 
@@ -2023,7 +2023,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.144.0"
+version = "0.145.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -2031,9 +2031,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/c1/fb0851857eb794b3203110a4763fb896583b99c0b925824e6b91f97ede7b/tollbooth_dpyc-0.144.0.tar.gz", hash = "sha256:c390426a2a80bfd66dde94877a3e763e78c01e4f65f7d2bf8ad35c00df555de6", size = 3157096, upload-time = "2026-12-25T02:24:16.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/05/2a/3a41b09dec0f1f7e0450fd99c3256c9a05cd0e8cb3f5e9253e935832cc9c/tollbooth_dpyc-0.145.0.tar.gz", hash = "sha256:3c9d2300223abd44fdda15b35729bda68af3aa6f32de4db43f6bedf9fa289585", size = 3159453, upload-time = "2026-12-25T04:30:43.71Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/2f/dbf231ced6072f1a525e1bdf3c9169b7a0090e7fbdbc770ea4ccc4f639aa/tollbooth_dpyc-0.144.0-py3-none-any.whl", hash = "sha256:7049f10d087ed494b72c58c136239d5411b9511882bfb9478976af88820bd70e", size = 591061, upload-time = "2026-12-25T02:24:14.252Z" },
+    { url = "https://files.pythonhosted.org/packages/67/f6/e7ffb2d8a9d85e44b52ecf7300e7532853e8347f4c81005d5c9abba137db/tollbooth_dpyc-0.145.0-py3-none-any.whl", hash = "sha256:2b9d447426aefa3bd4f0e3331b6ec694192a5963e3d7a9c24d5b3958a88e1130", size = 591588, upload-time = "2026-12-25T04:30:41.548Z" },
 ]
 
 [package.optional-dependencies]
